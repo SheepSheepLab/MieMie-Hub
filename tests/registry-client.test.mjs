@@ -38,8 +38,8 @@ test('popup login validates Registry origin, window and requestId; PKCE then mem
 test('401 clears expired session, logout revokes and changing Registry clears credentials',async()=>{let status=200;const f=fixture(()=>json({error:{message:'expired'}},status));await f.login();status=401;await assert.rejects(f.client.api('/api/me',{authenticated:true}),/expired/);assert.equal(f.client.getIdentity(),null);f.client.dispose();
  const other=fixture();await other.login();await other.client.logout();assert.equal(other.client.getIdentity(),null);assert.ok(other.requests.some(x=>x.url.endsWith('/api/auth/logout')&&x.init.headers.Authorization));other.client.dispose();
  const changed=fixture();await changed.login();changed.client.setBase('https://other.example');assert.equal(changed.client.getIdentity(),null);changed.client.dispose();});
-test('teardown and deadline cancel non-cooperative Registry request',async()=>{let signal;const f=fixture((u,i)=>{signal=i.signal;return new Promise(()=>{});});await assert.rejects(f.client.api('/api/catalog'),/超时|取消/);assert.equal(signal.aborted,true);const p=f.client.api('/api/catalog');f.client.dispose();await assert.rejects(p,/取消/);});
-test('response byte limit, malformed data and API path injection fail safely',async()=>{const f=fixture(()=>new Response(new Uint8Array(2*1024*1024+1)));await assert.rejects(f.client.api('/api/catalog'),/过大/);await assert.rejects(f.client.api('//evil.example'),/路径/);f.client.dispose();const g=fixture(()=>new Response('not-json'));await assert.rejects(g.client.api('/api/catalog'),/格式/);g.client.dispose();});
+test('only explicit cancellation or teardown cancels a non-cooperative Registry request',async()=>{let signal;const f=fixture((u,i)=>{signal=i.signal;return new Promise(()=>{});});const stop=new AbortController();const first=f.client.api('/api/catalog',{signal:stop.signal});await new Promise(r=>setTimeout(r,45));assert.equal(signal.aborted,false);stop.abort();await assert.rejects(first,/取消/);assert.equal(signal.aborted,true);const p=f.client.api('/api/catalog');f.client.dispose();await assert.rejects(p,/取消/);});
+test('malformed large data and API path injection fail safely',async()=>{const f=fixture(()=>new Response(new Uint8Array(2*1024*1024+1)));await assert.rejects(f.client.api('/api/catalog'),/格式异常/);await assert.rejects(f.client.api('//evil.example'),/路径/);f.client.dispose();const g=fixture(()=>new Response('not-json'));await assert.rejects(g.client.api('/api/catalog'),/格式/);g.client.dispose();});
 
 test('authorized Catalog uses only the opaque Registry session; anonymous Catalog stays public',async()=>{
  const f=fixture();await f.client.api('/api/catalog',{authenticated:'optional'});assert.equal(f.requests.at(-1).init.headers.Authorization,undefined);
@@ -142,8 +142,8 @@ test('canceling scan during account verification cannot publish a late identity 
   assert.equal((await f.client.login({onAuthorizationUrl})).profile.displayName,'Retried');
  }finally{f.client.dispose();}
 });
-test('poll timeout and teardown stop future requests without resurrecting identity',async()=>{
- const f=pollingFixture({readyAfter:10000,timeout:30});await assert.rejects(f.client.login(),/超时/);const n=f.requests.length;await new Promise(r=>setTimeout(r,20));assert.equal(f.requests.length,n);assert.equal(f.client.getIdentity(),null);f.client.dispose();
+test('handoff expiry and teardown stop future requests without resurrecting identity',async()=>{
+ const f=pollingFixture({readyAfter:10000,timeout:30});await assert.rejects(f.client.login(),/过期/);const n=f.requests.length;await new Promise(r=>setTimeout(r,20));assert.equal(f.requests.length,n);assert.equal(f.client.getIdentity(),null);f.client.dispose();
  const started=deferred(),response=deferred();const g=pollingFixture({complete:()=>{started.resolve();return response.promise;}});
  const pending=assert.rejects(g.client.login(),/取消/);await started.promise;g.client.dispose();await pending;
  response.resolve(json({token:'late',profile:{displayName:'Late'}}));await tick();assert.equal(g.client.getIdentity(),null);assert.ok(g.changes.every(x=>x===null));
@@ -191,16 +191,16 @@ test('authenticated status preserves Owner and explicit banned; old servers neve
 
 test('temporary authorization polling and profile network failures recover without early signed-in state',async()=>{
  let polls=0,profiles=0;const f=pollingFixture({complete:()=>{
-  if(++polls===1)throw new TypeError('Failed to fetch');
-  return polls===2?json({status:'pending'},202):json({token:'fixture-session',profile:{displayName:'Exchange'}});
- },me:()=>{assert.equal(f.client.getIdentity(),null);if(++profiles===1)throw new TypeError('Network lost');return json({profile:{displayName:'Verified'}});}});
- try{const identity=await f.client.login();assert.equal(identity.profile.displayName,'Verified');assert.equal(polls,3);assert.equal(profiles,2);assert.equal(f.changes.filter(Boolean).length,1);}finally{f.client.dispose();}
+  if(++polls<=4)throw new TypeError('Failed to fetch');
+  return polls===5?json({status:'pending'},202):json({token:'fixture-session',profile:{displayName:'Exchange'}});
+ },me:()=>{assert.equal(f.client.getIdentity(),null);if(++profiles<=4)throw new TypeError('Network lost');return json({profile:{displayName:'Verified'}});}});
+ try{const identity=await f.client.login();assert.equal(identity.profile.displayName,'Verified');assert.equal(polls,6);assert.equal(profiles,5);assert.equal(f.changes.filter(Boolean).length,1);}finally{f.client.dispose();}
 });
 test('persistent transport failure is bounded and reports the failing login stage',async()=>{
  const f=pollingFixture({complete:()=>{throw new TypeError('secret raw network diagnostic');}});
- try{await assert.rejects(f.client.login(),error=>{assert.match(error.message,/接收授权结果失败/);assert.doesNotMatch(error.message,/secret|codeVerifier|fixture-session/);return true;});assert.equal(f.requests.filter(r=>r.url.endsWith('/complete')).length,3);assert.equal(f.client.getIdentity(),null);}finally{f.client.dispose();}
- const g=pollingFixture({readyAfter:1,me:()=>{throw new TypeError('Failed to fetch');}});
- try{await assert.rejects(g.client.login(),/确认账号状态失败/);assert.equal(g.requests.filter(r=>r.url.endsWith('/me')).length,3);assert.ok(g.changes.every(x=>x===null));await assert.rejects(g.client.api('/api/submissions',{authenticated:true}),/请先/);}finally{g.client.dispose();}
+ try{await assert.rejects(f.client.login(),error=>{assert.match(error.message,/接收授权结果失败/);assert.doesNotMatch(error.message,/secret|codeVerifier|fixture-session/);return true;});assert.ok(f.requests.filter(r=>r.url.endsWith('/complete')).length>3);assert.equal(f.client.getIdentity(),null);}finally{f.client.dispose();}
+ const g=pollingFixture({complete:()=>json({token:'fixture-session',profile:{displayName:'Old'},expiresAt:new Date(Date.now()+100).toISOString()}),me:()=>{throw new TypeError('Failed to fetch');}});
+ try{await assert.rejects(g.client.login(),/会话已过期/);assert.ok(g.requests.some(r=>r.url.endsWith('/me')));assert.ok(g.changes.every(x=>x===null));await assert.rejects(g.client.api('/api/submissions',{authenticated:true}),/请先/);}finally{g.client.dispose();}
 });
 test('consumed handoffs and rejected sessions are never retried or accepted as logged in',async()=>{
  let n=0;const f=pollingFixture({complete:()=>{if(++n===1)throw new TypeError('response lost');return json({error:{message:'登录结果已使用，请重新登录'}},400);}});
@@ -213,7 +213,113 @@ test('logout during profile retry cancels future attempts and cannot publish sta
  try{const pending=assert.rejects(f.client.login(),/取消|上下文/);await started.promise;await f.client.logout();await pending;await new Promise(r=>setTimeout(r,20));assert.equal(attempts,1);assert.equal(f.client.getIdentity(),null);assert.ok(f.changes.every(x=>x===null));}finally{f.client.dispose();}
 });
 
-test('a timed-out poll is retried rather than mistaken for deliberate cancellation',async()=>{
- let calls=0;const f=pollingFixture({timeout:1000,requestTimeout:30,complete:()=>++calls===1?new Promise(()=>{}):json({token:'fixture-session',profile:{displayName:'Exchange'}})});
+test('a real transport failure retries; an accepted but slow poll is never replayed or cut off by handoff expiry',async()=>{
+ let calls=0;const f=pollingFixture({timeout:100,requestTimeout:30,complete:async()=>{
+  if(++calls===1)throw new TypeError('network unavailable');
+  await new Promise(r=>setTimeout(r,190));return json({token:'fixture-session',profile:{displayName:'Exchange'}});
+ }});
  try{const result=await f.client.login();assert.equal(calls,2);assert.equal(result.profile.displayName,'Current Fixture');assert.equal(f.changes.filter(Boolean).length,1);}finally{f.client.dispose();}
+});
+
+test('catalog keeps a complete valid response larger than 2 MiB including a split UTF-8 character', async () => {
+ const description = '界'.repeat(750000) + '🌙尾';
+ const bytes = new TextEncoder().encode(JSON.stringify({items:[{description}]}));
+ const f = fixture(()=>new Response(new ReadableStream({start(stream){
+   stream.enqueue(bytes.slice(0,31));
+   stream.enqueue(bytes.slice(31));
+   stream.close();
+ }}),{headers:{'content-length': String(bytes.byteLength)}}),{clientOptions:{timeoutMs:undefined}});
+ try {assert.equal((await f.client.api('/api/catalog')).items[0].description,description);}
+ finally {f.client.dispose();}
+});
+
+test('slow Registry response stays live after 15 seconds and preserves the complete error advice', async t => {
+ t.mock.timers.enable({apis:['setTimeout']});
+ const reply=deferred();
+ const f=fixture(()=>reply.promise,{clientOptions:{timeoutMs:undefined}});
+ const pending=f.client.api('/api/catalog');
+ t.mock.timers.tick(16000);
+ assert.equal(f.requests.at(-1).init.signal.aborted,false);
+ const advice='请核对项目说明。'.repeat(60)+'最后一步是重新选择项目。';
+ reply.resolve(json({error:{message:advice}},400));
+ try {await assert.rejects(pending,error=>error.message===advice);}
+ finally {f.client.dispose();}
+});
+
+test('invalid UTF-8 during authorization stops as a malformed response', async () => {
+ const f=pollingFixture({complete:()=>new Response(Uint8Array.of(255))});
+ try {
+  await assert.rejects(f.client.login(),/格式异常/);
+  assert.equal(f.requests.filter(r=>r.url.endsWith('/complete')).length,1);
+ } finally {f.client.dispose();}
+});
+
+test('expiry releases a stalled current-account verification', async () => {
+ const f=pollingFixture({complete:()=>json({token:'fixture-session',profile:{displayName:'Old'},expiresAt:new Date(Date.now()+100).toISOString()}),requestTimeout:2000,me:()=>new Promise(()=>{})});
+ try {await assert.rejects(f.client.login(),/会话已过期/);assert.equal(f.client.getIdentity(),null);}
+ finally {f.client.dispose();}
+});
+test('logout releases a stalled first authorization request and permits a new login', async () => {
+ const began=deferred();
+ let attempts = 0;
+ const f=fixture(null,{clientOptions:{timeoutMs:undefined,fetch:()=>{
+  if (++attempts === 1) {began.resolve();return new Promise(()=>{});}
+  return json({error:'第二次已送达'},400);
+ }}});
+ try {
+  const pending=assert.rejects(f.client.login(),/取消|上下文/);
+  await began.promise;
+  await f.client.logout();
+  await pending;
+  assert.equal(f.client.getIdentity(),null);
+  await assert.rejects(f.client.login(),/第二次已送达/);
+ } finally {f.client.dispose();}
+});
+
+test('late browser return checks the server bridge once before expiring the original authorization',async()=>{
+ const f=pollingFixture({readyAfter:1,timeout:20});
+ f.host.document=new EventTarget();f.host.document.visibilityState='hidden';
+ const prepared=deferred();
+ try{
+   const login=f.client.login({onAuthorizationUrl:prepared.resolve});
+   login.catch(()=>{});
+   await prepared.promise;
+   await new Promise(resolve=>setTimeout(resolve,45));
+   assert.equal(f.requests.length,1);
+   f.host.document.visibilityState='visible';
+   f.host.document.dispatchEvent(new Event('visibilitychange'));
+   f.host.dispatchEvent(new Event('focus'));
+   assert.equal((await login).profile.displayName,'Current Fixture');
+   assert.deepEqual(f.requests.map(r=>new URL(r.url).pathname),['/api/auth/start','/api/auth/complete','/api/me']);
+ }finally{f.client.dispose()}
+});
+test('a pending response sent before expiry cannot conceal a grant accepted in the last interval',async()=>{
+ let calls=0;
+ const f=pollingFixture({timeout:24,complete:async()=>{
+   if(++calls===1){await new Promise(resolve=>setTimeout(resolve,45));return json({status:'pending'},202);}
+   return json({token:'fixture-session',profile:{displayName:'Approved'}});
+ }});
+ try{assert.equal((await f.client.login()).profile.displayName,'Current Fixture');assert.equal(calls,2)}
+ finally{f.client.dispose()}
+});
+
+test('only an actual catalog search gets shortening advice on a 414 or 431, without retry or synthetic data', async ()=>{
+  for (const status of [414,431]) {
+    const f=fixture(()=>new Response('<html>Too large</html>',{status}));
+    const q='目录'.repeat(1200)+'末尾', path='/api/catalog?'+new URLSearchParams({page:'1',pageSize:'12',q,source:''});
+    await assert.rejects(f.client.api(path),e=>e.message.includes('HTTP '+status)&&e.message.includes('缩短搜索词'));
+    assert.equal(f.requests.length,1);
+    assert.equal(f.requests[0].init.method,'GET');
+    assert.equal(new URL(f.requests[0].url).searchParams.get('q'),q);
+    for(const url of ['/api/catalog?q=&source=','/api/me','/api/github/preview?url=test']){
+      await assert.rejects(f.client.api(url),e=>!e.message.includes('缩短搜索词'));
+    }
+  }
+});
+
+test('network error during a catalog search offers shortening without asserting an unknown HTTP status',async()=>{
+ const f=fixture(()=>{throw new TypeError('Failed to fetch');});
+ await assert.rejects(f.client.api('/api/catalog?q=x'),e=>e.code==='network_unavailable'&&/检查网络或缩短搜索词/.test(e.message)&&!/431|414/.test(e.message));
+ await assert.rejects(f.client.api('/api/catalog?q='),e=>e.code==='network_unavailable'&&!/缩短搜索词/.test(e.message));
+ assert.equal(f.requests.length,2);
 });

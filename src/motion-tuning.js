@@ -15,3 +15,10 @@ export const SURFACE_TUNING = Object.freeze({
   faceEnterEnd:.42, faceExitStart:.45, faceExitEnd:.86,
   fallbackScale:.96, fallbackOffset:12,
 });
+
+export const SIDEBAR_MOTION=Object.freeze({
+ slideOpen:340,
+ slideClose:300,
+ discs:320,
+ ease:'cubic-bezier(.22,.30,.26,1)',
+});

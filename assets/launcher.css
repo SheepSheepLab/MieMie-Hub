@@ -16,16 +16,16 @@
 #miemie-hub-shell .mm-launcher-image img{width:100%;height:100%;object-fit:cover;pointer-events:none}
 #miemie-hub-shell .ts-orb[data-launcher-orb]{touch-action:pan-y;cursor:pointer;box-shadow:var(--mie-orb-launcher-shadow)}
 #miemie-hub-shell .mm-hub-launcher-label{position:absolute;top:calc(100% + 8px);left:50%;transform:translateX(-50%);font-size:11px;white-space:nowrap;text-shadow:0 2px 6px #000;pointer-events:none;transform-origin:50% 50%}
-@media(hover:hover){#miemie-hub-shell .mm-app:hover,#miemie-hub-shell .ts-orb[data-launcher-orb]:hover{transform:translateY(var(--mie-hover-lift));scale:var(--mie-hover-scale);filter:brightness(1.08);box-shadow:var(--mie-app-hover-shadow);border-color:var(--mie-app-hover-border)}}
-#miemie-hub-shell .mm-app:active,#miemie-hub-shell .ts-orb[data-launcher-orb]:active{transform:translateY(0);scale:var(--mie-press-scale);filter:brightness(1.12)}
+@media(hover:hover){#miemie-hub-shell :where(#meeme-combined-menu) .mm-app:hover,#miemie-hub-shell .ts-orb[data-launcher-orb]:hover{transform:translateY(var(--mie-hover-lift));scale:var(--mie-hover-scale);filter:brightness(1.08);box-shadow:var(--mie-app-hover-shadow);border-color:var(--mie-app-hover-border)}}
+#miemie-hub-shell :where(#meeme-combined-menu) .mm-app:active,#miemie-hub-shell .ts-orb[data-launcher-orb]:active{transform:translateY(0);scale:var(--mie-press-scale);filter:brightness(1.12)}
 #meeme-combined-menu .mm-launcher-hint{position:absolute;bottom:max(16px,env(safe-area-inset-bottom));left:16px;right:16px;text-align:center;margin:0;pointer-events:none;font-size:12px;color:#ddd0edb3;opacity:0;transition:opacity var(--mie-motion-normal)}
 #meeme-combined-menu[data-open=true] .mm-launcher-hint{opacity:1}
 @media(max-width:480px){#miemie-hub-shell{--mie-blur:8px}#miemie-hub-shell .mm-app>span{font-size:24px}}
 
 #miemie-hub-shell .mm-app::before{content:'';position:absolute;inset:-6px;border:1px solid var(--mie-app-ring);border-radius:50%;opacity:0;transition:opacity var(--mie-motion-highlight);pointer-events:none}
-@media(hover:hover){#miemie-hub-shell .mm-app:hover::before{opacity:.3}}
-#miemie-hub-shell .mm-app:focus-visible::before{opacity:.3}
-#miemie-hub-shell .mm-app:focus-visible{transform:translateY(var(--mie-hover-lift));scale:var(--mie-hover-scale)}
+@media(hover:hover){#miemie-hub-shell :where(#meeme-combined-menu) .mm-app:hover::before{opacity:.3}}
+#miemie-hub-shell :where(#meeme-combined-menu) .mm-app:focus-visible::before{opacity:.3}
+#miemie-hub-shell :where(#meeme-combined-menu) .mm-app:focus-visible{transform:translateY(var(--mie-hover-lift));scale:var(--mie-hover-scale)}
 
 /* Hover must not add a second transform while the real Hub is flying. */
 #meeme-combined-menu[data-moving=true] .ts-orb[data-launcher-orb]{transform:none;scale:1;transition:none}
@@ -40,3 +40,90 @@
 /* Presentation-only wave underneath the unchanged honeycomb canvas. */
 #meeme-combined-menu .mm-launcher-ripple{position:absolute;pointer-events:none;border:1px solid var(--mie-highlight);border-radius:50%;box-shadow:var(--mie-glow);opacity:0;will-change:transform,opacity}
 #meeme-combined-menu[data-surface=true] .mm-launcher-ripple{visibility:hidden}
+/* The launchers share watch dials and the existing artwork placement. */
+#miemie-hub-shell .mm-app{background:#2c2142;border-color:#ba9fec78;box-shadow:inset 0 0 0 2px #100b2166}
+#miemie-hub-shell .mm-app:has(.mm-launcher-image){background:var(--mie-app-fill);box-shadow:0 1px 2px #100b2199;filter:none}
+#miemie-hub-shell .mm-app:has(.mm-launcher-symbol){box-shadow:inset 0 0 0 3px #100b218c}
+#miemie-hub-shell .mm-app>span.mm-launcher-symbol{position:absolute;inset:50% auto auto 50%;width:53%;aspect-ratio:1;transform:translate(-50%,-50%);display:block;font-size:0;line-height:0}
+#miemie-hub-shell .mm-launcher-symbol img{display:block;width:100%;height:100%;object-fit:contain;pointer-events:none}
+#miemie-hub-shell :where(#meeme-combined-menu) .mm-app:focus-visible{border-color:var(--mie-app-hover-border)}
+
+#miemie-hub-shell{--mm-sidebar-cue-fill:#a082d5;--mm-sidebar-cue-shadow:inset 0 0 0 1px #dccef87a,0 0 8px #8a72b864}
+/* The visual mark passes just ahead of the rail inside the clip. */
+#mm-hub-sidebar-dock{position:fixed;width:calc(var(--mm-sidebar-width) + 12px);margin-left:-12px;overflow-x:clip;overflow-y:visible;z-index:5;pointer-events:none;--mm-sidebar-handle:8px}
+#miemie-hub-shell[data-surface-origin=sidebar]::before{transform:translate(var(--mm-sidebar-fixed-shift-x,0px),var(--mm-sidebar-fixed-shift-y,0px))}
+#mm-hub-sidebar-dock[data-surface] [data-hub-sidebar-handle],
+#mm-hub-sidebar-dock[data-surface] .mm-sidebar-mark,
+#mm-hub-sidebar-dock[data-surface] #mm-hub-sidebar:not([data-selected]){visibility:hidden}
+#miemie-hub-shell [data-hub-sidebar-handle]{position:absolute;right:0;z-index:1;width:var(--mm-sidebar-handle);min-height:0;padding:0;border:0;border-radius:10px 0 0 10px;background:transparent;box-shadow:none;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;pointer-events:auto}
+#miemie-hub-shell [data-hub-sidebar-handle]:hover{box-shadow:none}
+#miemie-hub-shell [data-hub-sidebar-handle]:focus-visible{outline-offset:-1px}
+/* Match the resting transform to the animation endpoints to keep its origin. */
+#mm-hub-sidebar-dock .mm-sidebar-travel{position:absolute;inset:0 0 0 auto;z-index:2;width:var(--mm-sidebar-width);transform:translate3d(100%,0,0);pointer-events:none}
+#mm-hub-sidebar-dock .mm-sidebar-travel[data-open]{transform:translate3d(0,0,0)}
+#mm-hub-sidebar-dock .mm-sidebar-mark{position:absolute;top:50%;right:calc(100% + var(--mm-sidebar-mark-inset));translate:0 -50%;width:4px;height:var(--mm-sidebar-mark-size);border-radius:99px;background:var(--mm-sidebar-cue-fill);box-shadow:var(--mm-sidebar-cue-shadow);opacity:.72;pointer-events:none}
+#mm-hub-sidebar-dock .mm-sidebar-travel[data-open] .mm-sidebar-mark{opacity:0}
+#miemie-hub-shell[data-dock-mode-flight=to-sidebar] [data-hub-sidebar-handle],
+#miemie-hub-shell[data-dock-mode-flight=to-sidebar] .mm-sidebar-mark,
+#miemie-hub-shell[data-dock-mode-flight=to-orb] .ts-orb{visibility:hidden}
+
+/* Keep the rail on the same paint layer through the reveal's opacity handoff. */
+#mm-hub-sidebar{position:absolute;right:0;z-index:2;width:var(--mm-sidebar-width);overflow:hidden;pointer-events:none;will-change:opacity}
+#mm-hub-sidebar::before{content:'';position:absolute;inset:0;background:radial-gradient(ellipse var(--mm-sidebar-wash-x,72px) var(--mm-sidebar-wash-y,0px) at right var(--mm-sidebar-wash-center,50%),rgb(11 8 20 / .44) 0%,rgb(11 8 20 / .29) 40%,rgb(11 8 20 / .13) 68%,rgb(11 8 20 / .04) 86%,transparent 100%);--mm-sidebar-edge-mask:linear-gradient(to bottom,transparent,#000 var(--mm-sidebar-edge-fade),#000 calc(100% - var(--mm-sidebar-edge-fade)),transparent);-webkit-mask-image:var(--mm-sidebar-edge-mask);mask-image:var(--mm-sidebar-edge-mask);pointer-events:none}
+#mm-hub-sidebar .mm-sidebar-scroll{position:absolute;inset:0;display:flex;overflow-anchor:none;touch-action:pan-y;flex-direction:column;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none;pointer-events:none}
+#mm-hub-sidebar[data-static-list] .mm-sidebar-scroll{overflow:clip}
+#mm-hub-sidebar .mm-sidebar-scroll::-webkit-scrollbar{display:none}
+/* A notice or a keyboard may temporarily leave room for only one disc. */
+#mm-hub-sidebar[data-single-disc] .mm-sidebar-scroll{scroll-snap-type:y mandatory}
+#mm-hub-sidebar[data-single-disc] .mm-sidebar-slot{scroll-snap-align:center}
+#mm-hub-sidebar .mm-sidebar-apps{position:relative;display:grid;justify-items:end;gap:var(--mm-sidebar-gap);margin-block:auto;padding:5px var(--mm-sidebar-inset) 5px 5px;flex:none}
+#mm-hub-sidebar .mm-sidebar-slot{width:var(--mm-sidebar-disc-size);height:var(--mm-sidebar-disc-size);display:grid;grid-template-rows:100%;place-items:center;position:relative}
+/* Hit only the scrollable strip. Leave the handle and the chat beside it alone. */
+#mm-hub-sidebar[data-overflow]:not([inert]) .mm-sidebar-apps::before{content:'';position:absolute;inset-block:calc(-1 * var(--mm-sidebar-extra,0px));right:var(--mm-sidebar-handle);width:calc(var(--mm-sidebar-disc-size) + var(--mm-sidebar-inset) - var(--mm-sidebar-handle) + 5px);pointer-events:auto;touch-action:pan-y}
+#mm-hub-sidebar[data-edge-motion=view] .mm-sidebar-slot{view-timeline:--mm-disc block;view-timeline-inset:0}
+#miemie-hub-shell #mm-hub-sidebar[data-edge-motion=view] .mm-app{animation:mm-sidebar-disc-edge auto linear both;animation-timeline:--mm-disc}
+#miemie-hub-shell #mm-hub-sidebar:is([data-edge-motion=observe],[data-edge-motion=still]) .mm-app{scale:0}
+#mm-hub-sidebar:is([data-edge-motion=observe],[data-edge-motion=still]) .mm-sidebar-slot{height:var(--mm-sidebar-band);margin-block:calc((var(--mm-sidebar-disc-size) - var(--mm-sidebar-band)) / 2)}
+#miemie-hub-shell #mm-hub-sidebar .mm-app{width:var(--mm-sidebar-disc-size);height:var(--mm-sidebar-disc-size);min-height:var(--mm-sidebar-disc-size);border-radius:50%;transform:none;scale:1;filter:none;opacity:1;pointer-events:auto;background:#2c2142;border-color:#ba9fec78;box-shadow:inset 0 0 0 2px #100b2166;transition:transform var(--mm-sidebar-disc-motion) var(--mm-sidebar-ease),opacity var(--mm-sidebar-disc-motion) var(--mm-sidebar-ease)}
+#miemie-hub-shell #mm-hub-sidebar .mm-app:has(.mm-launcher-image){background:var(--mie-app-fill);box-shadow:0 1px 2px #100b2199}
+#miemie-hub-shell #mm-hub-sidebar .mm-app:has(.mm-launcher-symbol){box-shadow:inset 0 0 0 3px #100b218c}
+#miemie-hub-shell #mm-hub-sidebar .mm-app:not(:has(img))>span{font-size:calc(var(--mm-sidebar-disc-size) * .45)}
+#miemie-hub-shell #mm-hub-sidebar .mm-app small{display:none}
+#miemie-hub-shell #mm-hub-sidebar .mm-app:focus-visible{z-index:2;outline:1px solid var(--mie-highlight);outline-offset:-4px}
+#miemie-hub-shell #mm-hub-sidebar .mm-app::before{inset:-1px;border:1px solid #c5acec;border-radius:50%;opacity:0;transition:opacity var(--mm-sidebar-disc-motion) var(--mm-sidebar-ease)}
+#miemie-hub-shell #mm-hub-sidebar[data-tight] .mm-app::before{inset:1px}
+/* Fade the ink inside the ring's fixed paint bounds, so hovering does not
+   promote and discard an opacity layer within the clipped disc list. */
+#miemie-hub-shell #mm-hub-sidebar .mm-app::after{content:'';position:absolute;inset:-2px;border:1px solid #e3ceff00;border-radius:50%;box-shadow:0 0 4px #ead6ff00,0 0 9px 1px #b391f500,inset 0 0 4px #c8a8ff00;transition:border-color var(--mie-motion-highlight),box-shadow var(--mie-motion-highlight);pointer-events:none}
+@media(hover:hover) and (pointer:fine){
+ #miemie-hub-shell #mm-hub-sidebar:not([inert]) .mm-app:not([data-sidebar-selected]):hover::after{border-color:#e3ceff;box-shadow:0 0 4px #ead6ffc4,0 0 9px 1px #b391f587,inset 0 0 4px #c8a8ff8c}
+}
+@media(pointer:coarse){
+ #mm-hub-sidebar .mm-sidebar-apps{row-gap:max(var(--mm-sidebar-gap),44px - var(--mm-sidebar-disc-size))}
+ /* Keep a centered 44px finger target, even for a shrinking disc. */
+ #miemie-hub-shell #mm-hub-sidebar:not([inert]) .mm-app::after{inset:50% auto auto 50%;width:44px;height:44px;translate:-50% -50%;scale:var(--mm-sidebar-hit-scale,1);box-sizing:border-box;pointer-events:auto}
+ #miemie-hub-shell #mm-hub-sidebar[data-edge-motion=view]:not([inert]) .mm-app::after{animation:mm-sidebar-hit-edge auto linear both;animation-timeline:--mm-disc}
+}
+#miemie-hub-shell #mm-hub-sidebar[inert] .mm-app,#mm-hub-sidebar-dock[inert] [data-hub-sidebar-handle]{pointer-events:none}
+#mm-hub-sidebar[data-short]:not([data-selected]) .mm-sidebar-apps{visibility:hidden}
+#mm-hub-sidebar[data-short]:not([data-selected])::before{opacity:0}
+#miemie-hub-shell[data-sidebar-cover] #mm-hub-sidebar-dock[data-narrow] #mm-hub-sidebar[data-selected]{opacity:0}
+
+#miemie-hub-shell #mm-hub-sidebar[data-selected]:not([data-returning]) .mm-app:not([data-sidebar-selected]){opacity:.34;transform:translateX(calc(var(--mm-sidebar-inset) + var(--mm-sidebar-disc-size) / 2)) scale(.94)}
+#miemie-hub-shell #mm-hub-sidebar [data-sidebar-selected]{z-index:2}
+#miemie-hub-shell #mm-hub-sidebar [data-sidebar-selected]::before{opacity:1;box-shadow:inset 0 0 1px #e8d9ff65;animation:mm-sidebar-origin-ring var(--mm-sidebar-disc-motion) var(--mm-sidebar-ease)}
+#miemie-hub-shell #mm-hub-sidebar[data-returning] [data-sidebar-selected]::before{opacity:0;animation:none}
+@keyframes mm-sidebar-origin-ring{from{opacity:.20;box-shadow:inset 0 1px 1px #e8d9ffaa}to{opacity:1;box-shadow:inset 0 0 1px #e8d9ff65}}
+#miemie-hub-shell .mm-sidebar-flight{position:absolute;pointer-events:none;z-index:6;border:0 solid transparent;border-radius:999px;overflow:hidden}
+#miemie-hub-shell .mm-sidebar-flight img{display:block;width:100%;height:100%;object-fit:cover;clip-path:circle(49%);border-radius:50%}
+#miemie-hub-shell :is(.mm-sidebar-pulse,.mm-dock-preview-waves){position:absolute;top:50%;pointer-events:none}
+#miemie-hub-shell .mm-sidebar-pulse{right:calc(var(--mm-sidebar-mark-inset) + 2px);z-index:3}
+#miemie-hub-shell .mm-sidebar-wave{position:absolute;right:0;top:50%;width:var(--mm-sidebar-wave-reach);height:var(--mm-sidebar-wave-height);translate:0 -50%;transform-origin:right center;border:1px solid #c7a8fc;border-right:0;border-radius:100% 0 0 100% / 50% 0 0 50%;opacity:0;pointer-events:none}
+#miemie-hub-shell .mm-sidebar-wave:first-child{--mm-sidebar-wave-end:scale(1);--mm-sidebar-wave-opacity:.58}
+#miemie-hub-shell .mm-sidebar-wave:last-child{--mm-sidebar-wave-end:scale(.84,.89);--mm-sidebar-wave-opacity:.42}
+#miemie-hub-shell .mm-sidebar-pulse .mm-sidebar-wave{animation:mm-sidebar-commit-wave 500ms cubic-bezier(.16,1,.3,1) both}
+#miemie-hub-shell .mm-sidebar-pulse .mm-sidebar-wave:last-child{animation-delay:140ms}
+@keyframes mm-sidebar-commit-wave{0%{opacity:0;transform:scale(.18,.65)}13%{opacity:var(--mm-sidebar-wave-opacity)}100%{opacity:0;transform:var(--mm-sidebar-wave-end)}}
+@keyframes mm-sidebar-preview-wave{0%{opacity:0;transform:scale(.18,.65)}5%{opacity:var(--mm-sidebar-wave-opacity)}66%,100%{opacity:0;transform:var(--mm-sidebar-wave-end)}}
+@media(prefers-reduced-motion:reduce){#miemie-hub-shell .mm-dock-preview[data-previewing][data-mode=sidebar] .mm-sidebar-wave:first-child{opacity:.26;transform:scale(.45,.8)}}
+@media(hover:none),(pointer:coarse){#mm-hub-sidebar-dock{--mm-sidebar-handle-space:24px;--mm-sidebar-handle:var(--mm-sidebar-handle-space)}}

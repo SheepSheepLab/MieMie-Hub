@@ -62,7 +62,7 @@ async function check(name,fn){await fn();results.push({name,passed:true});consol
 async function fixture({legacy=false,cors=false,corrupt=false,oldHub=false}={}) {
   const errors=[],calls=[],backups=[],writes=[],subscriptions=new Set(),frames=new Map(),blobURLs=new Map();
   const vc=new VirtualConsole();vc.on('jsdomError',e=>errors.push(String(e)));vc.on('error',(...e)=>errors.push(e.map(String).join(' ')));
-  const dom=new JSDOM('<!doctype html><body><form id="send_form"><textarea id="send_textarea"></textarea><button id="send_but"></button></form></body>',{url:'https://ecosystem-fixture.invalid/',runScripts:'outside-only',virtualConsole:vc});
+  const dom=new JSDOM('<!doctype html><body><form id="send_form"><textarea id="send_textarea"></textarea><button id="send_but"></button></form></body>',{url:'https://ecosystem-fixture.invalid/',runScripts:'outside-only',virtualConsole:vc,pretendToBeVisual:true});
   const h=dom.window,d=h.document;let serial=0, closing=false, reconcileQueue=Promise.resolve(), registryOffline=false;
   const actualHubId='fixture-user-hub', actualLegacyId='fixture-user-renamed-polisher';
   const other={type:'script',id:'fixture-other-script',enabled:true,name:'Development Fixture other script',content:'window.parent.__fixtureOtherStarts=(window.parent.__fixtureOtherStarts||0)+1;',info:'untouched',button:{enabled:false,buttons:[]},data:{preserve:[1,2,3]},export_with:{data:true,button:true}};
@@ -77,6 +77,9 @@ async function fixture({legacy=false,cors=false,corrupt=false,oldHub=false}={}) 
   const worldbook={entries:{1:{uid:1,comment:'Development Fixture timeline',disable:false,content:'<world_timeline>\n事件一：测试（60年3月15日）：结束\n</world_timeline>'}}};
   const ctx={characterId:0,characters:[{avatar:'fixture.png',name:'Development Fixture'}],chatId:'fixture-chat',groupId:null,chat:[{is_user:false,is_system:false,mes:text,swipe_id:0}],eventTypes:Object.fromEntries(events.map(x=>[x,x])),saveChat:async()=>{},stopGeneration(){},getRequestHeaders:()=>({'Content-Type':'application/json'}),loadWorldInfo:async()=>clone(worldbook),saveWorldInfo:async()=>{},reloadWorldInfoEditor(){},mainApi:'openai'};
   h.SillyTavern={getContext:()=>ctx};h.visualViewport=Object.assign(new h.EventTarget(),{width:1024,height:768,offsetLeft:0,offsetTop:0});
+  // Development builds have no directory by default. Use the fetchMock
+  // endpoint below so that both online and offline paths actually run.
+  h.localStorage.setItem('miemie_registry_url_v1','https://registry.sheepsheeplab.com');
   h.localStorage.setItem('meeme_translation_key_v1',JSON.stringify({base:'https://fixture-api.invalid/v1',key:'fixture-not-real-api-key'}));h.localStorage.setItem('meeme_timeline_dock_v1',JSON.stringify({side:'right',ratio:0.4}));h.localStorage.setItem('fixture-other-storage','keep');
   if(oldHub){
     h.localStorage.setItem('miemie_hub_shortcuts_v1',JSON.stringify({'miemie.polisher':true}));
@@ -123,7 +126,9 @@ async function fixture({legacy=false,cors=false,corrupt=false,oldHub=false}={}) 
     if(sourceBefore?.disposed)await sourceBefore.settled();
     await tick();item.frame.remove();await tick();
   }
+  const polisherStarts=[];
   function mount(script) {
+    if(script.content===polisherArtifact.content)polisherStarts.push(JSON.stringify(vars));
     const frame=d.createElement('iframe');d.body.appendChild(frame);const w=frame.contentWindow;
     block(w);Object.defineProperty(w,'crypto',{value:webcrypto});Object.assign(w,{TextEncoder,TextDecoder,Response,Request,Headers,ReadableStream,structuredClone,fetch:fetchMock,getScriptId:()=>script.id,getScriptTrees:options=>{assert.equal(options.type,'global');return clone(trees);},
       updateScriptTreesWith:(updater,options)=>{assert.equal(options.type,'global');const old=clone(trees),result=updater(clone(trees));assert.ok(Array.isArray(result));assert.equal(typeof result.then,'undefined');trees=clone(result);diskTrees=clone(result);writes.push({before:old,after:clone(trees)});schedule();return clone(trees);},
@@ -140,17 +145,31 @@ async function fixture({legacy=false,cors=false,corrupt=false,oldHub=false}={}) 
     await tick();
   }
   function schedule(){reconcileQueue=reconcileQueue.then(reconcile).catch(e=>{errors.push(e.stack);});return reconcileQueue;}
+  async function checkRegistration(label){
+    // Old fixtures are API 1. Current Hub manages their files without
+    // starting their unsupported runtime. An upgrade must start API 2.
+    if(!oldHub&&legacy&&installed()?.content===legacyArtifact.content){
+      assert.equal(h.__MieMieHub.extensions.get('miemie.polisher'),null);
+      assert.equal(d.querySelector('[data-hub-app="miemie.polisher"]'),null);
+    }else await until(()=>h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,label);
+  }
   await schedule();await until(()=>h.__MieMieHub,'Hub startup');await h.__MieMieHub.ready;
-  if(legacy)await until(()=>h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'legacy Polisher startup');
+  h.HTMLDialogElement.prototype.showModal??=function(){this.open=true;};
+  h.HTMLDialogElement.prototype.close??=function(){this.open=false;};
   const q=selector=>d.querySelector(selector);
   const click=selector=>{const node=q(selector);assert.ok(node,'Missing '+selector+'; UI: '+q('[data-hub-panel="extension-center"]')?.textContent);assert.equal(node.disabled,false,'disabled '+selector);node.click();};
+  async function previewRepo(){
+    const input=q('.mm-catalog-search input');
+    input.value=repoURL;input.dispatchEvent(new h.Event('input',{bubbles:true}));
+    await action('github:preview');
+  }
   async function center(tab='discover'){
     await h.__MieMieHub.open();click('[data-hub-app="extension-center"]');await tick();
     click('[data-center-tab="'+tab+'"]');
     // Installed rendering includes asynchronous host readback; one event-loop
     // tick is not evidence that the requested tab has finished rendering.
     await until(()=>q('[data-center-tab="'+tab+'"]')?.getAttribute('aria-selected')==='true' &&
-      (tab!=='installed'||q('[data-hub-panel="extension-center"]')?.textContent.includes('已识别的全局')),'center tab '+tab);
+      (tab!=='installed'||q('[data-extension-id]')||q('[data-hub-panel="extension-center"]')?.textContent.includes('没有已注册的扩展。')),'center tab '+tab);
     if(tab==='installed'&&q('[data-extension-id="miemie.polisher"] > .mm-catalog-row-open'))openInstalledDetails(h,'miemie.polisher');
   }
   async function action(name){
@@ -158,12 +177,13 @@ async function fixture({legacy=false,cors=false,corrupt=false,oldHub=false}={}) 
     click('[data-action="'+name+'"]');await tick();
   }
   const installed=()=>flat(trees).map(x=>x.script).find(x=>x.content.startsWith('// MieMie-Extension-Build:')||x.content.startsWith('// MieMie Polisher ·'));
+  if(legacy)await checkRegistration('legacy Polisher startup');
   async function drain(){await reconcileQueue;await tick();if(h.__MieMiePolisherSource)await h.__MieMiePolisherSource.settled();await tick();}
-  return {h,d,q,click,center,action,installed,drain,calls,backups,writes,errors,subscriptions,frames,actualLegacyId,actualHubId,initialLegacy:legacyScript,other,vars,worldbook,ctx,
+  return {h,d,q,click,center,previewRepo,polisherStarts,action,installed,drain,calls,backups,writes,errors,subscriptions,frames,actualLegacyId,actualHubId,initialLegacy:legacyScript,other,vars,worldbook,ctx,
     trees:()=>clone(trees),registryOffline(){registryOffline=true;},
     async reloadFromDisk(){await drain(); for(const id of [...frames.keys()])await stop(id); trees=JSON.parse(JSON.stringify(diskTrees)); await schedule(); await h.__MieMieHub.ready; await until(()=>h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'Polisher restarted from disk'); await drain();},
     async stopHub(){await stop(actualHubId);await drain();},
-    async restartHub(){await schedule();await until(()=>h.__MieMieHub,'Hub restart');await h.__MieMieHub.ready;await until(()=>h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'Polisher recollected');await drain();},
+    async restartHub(){await schedule();await until(()=>h.__MieMieHub,'Hub restart');await h.__MieMieHub.ready;await checkRegistration('Polisher recollected');await drain();},
     async close(){closing=true;for(const id of [...frames.keys()].filter(id=>id!==actualHubId))await stop(id);await stop(actualHubId);dom.window.close();assert.deepEqual(errors,[]);assert.equal(subscriptions.size,0);},
   };
 }
@@ -176,8 +196,9 @@ try {
     await f.center('mine');assert.ok(f.q('[data-hub-panel="extension-center"] .mm-hub-header [data-action="registry:login"]'));await f.center('discover');assert.equal(f.installed(),undefined);
   });
   await check('author GitHub preview downloads verified package and installs real Polisher artifact without manual import',async()=>{
-    f.q('[aria-label="GitHub Repository URL"]').value=repoURL;await f.action('github:preview');await until(()=>f.q('[data-action="package:install"]'),'package preview');await f.action('package:install');
+    await f.previewRepo();await until(()=>f.q('[data-action="package:install"]'),'package preview');await f.action('package:install');
     await until(()=>f.h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'automatic package registration');await f.drain();
+    await until(()=>f.q('[data-extension-id="miemie.polisher"]'),'foreground install receipt and automatic Installed navigation');
     assert.equal(f.installed().content,polisherArtifact.content);assert.notEqual(f.installed().id,polisherArtifact.id);assert.equal(f.h.__MieMiePolisherSource.mode,'hub');assert.ok(f.q('[data-extension-id="miemie.polisher"]'));
     assert.ok(f.calls.some(x=>x.url===repoAPI+'/releases/assets/'+assetId));assert.ok(f.calls.every(x=>x.url===f.h.location.origin+'/api/settings/get'||x.url.startsWith(repoAPI)||x.url==='https://registry.sheepsheeplab.com/api/catalog?page=1&pageSize=12&q=&source='));assert.equal(f.writes.length,1);assert.deepEqual(f.trees()[0],f.other);
   });
@@ -188,19 +209,29 @@ try {
     await f.center('installed');await f.action('miemie.polisher:toggle');await until(()=>f.h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'physical reenable');await f.drain();assert.equal(f.installed().enabled,true);assert.equal(f.d.querySelectorAll('#meeme-translation').length,1);assert.equal(f.d.querySelectorAll('[data-miemie-polisher-native]').length,1);
   });
   await check('installed version comparison reports the same author version without offering an update',async()=>{
-    await f.center('installed');await f.action('miemie.polisher:check');await until(()=>f.q('.mm-center-notice')?.textContent.includes(metadata.version),'same version result');
+    await f.center('installed');await f.action('miemie.polisher:check');
+    await until(()=>f.q('[data-action="miemie.polisher:check"]')?.textContent.includes('已是最新'),'same version result');
+    assert.ok(openInstalledDetails(f.h,'miemie.polisher').textContent.includes('最新版本：'+metadata.version));
     assert.equal(f.q('[data-action="miemie.polisher:update"]'),null);assert.equal(f.installed().content,polisherArtifact.content);
   });
   await check('physical uninstall creates no backup and removes only target script; saved business data survives',async()=>{
     const before=clone(f.installed()),data=JSON.stringify(f.vars),key=f.h.localStorage.getItem('meeme_translation_key_v1');
-    await f.center('installed');await f.action('miemie.polisher:uninstall');await until(()=>!f.installed(),'target physically removed');await f.drain();
+    await f.center('installed');
+    const prompts=[],initial=f.writes.length;
+    f.h.confirm=text=>{prompts.push(text);return false;};
+    await f.action('miemie.polisher:uninstall');await f.drain();
+    assert.equal(prompts.length,1);assert.match(prompts[0],/删除.*data.*不创建备份.*独立保存的设置.*不受影响/);
+    assert.deepEqual(f.installed(),before);assert.equal(f.writes.length,initial);
+    f.h.confirm=text=>{assert.equal(text,prompts[0]);return true;};
+    await f.action('miemie.polisher:uninstall');await until(()=>!f.installed(),'target physically removed');await f.drain();
     assert.equal(f.backups.length,0);assert.equal(f.h.__MieMieHub.extensions.get('miemie.polisher'),null);assert.equal(f.q('[data-miemie-polisher-native]'),null);assert.equal(JSON.parse(f.h.localStorage.getItem('miemie_hub_shortcuts_v1'))['miemie.polisher'],undefined);assert.deepEqual(f.trees()[0],f.other);assert.equal(JSON.stringify(f.vars),data);assert.equal(f.h.localStorage.getItem('meeme_translation_key_v1'),key);checkTimeline(f.h);
   });
   await check('uninstalled Polisher can be reinstalled through the real center without an uninstall backup',async()=>{
-    await f.center();f.q('[aria-label="GitHub Repository URL"]').value=repoURL;await f.action('github:preview');await until(()=>f.q('[data-action="package:install"]'),'reinstall preview');await f.action('package:install');
+    await f.center();await f.previewRepo();await until(()=>f.q('[data-action="package:install"]'),'reinstall preview');await f.action('package:install');
     await until(()=>f.h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'reinstalled active');await f.drain();
     assert.equal(f.installed().content,polisherArtifact.content);assert.equal(f.backups.length,0);assert.deepEqual(f.trees()[0],f.other);
   });
+  const freshVars=clone(f.vars);
   await f.close();activeFixture=null;
   const u=activeFixture=await fixture({legacy:true});
   await check('published baseline is identified by verified content despite custom installed ID, folder and rename',async()=>{
@@ -211,7 +242,11 @@ try {
     const before=clone(u.installed()),vars=JSON.stringify(u.vars),key=u.h.localStorage.getItem('meeme_translation_key_v1'),worldbook=JSON.stringify(u.worldbook);
     await u.action('miemie.polisher:check');await until(()=>u.q('[data-action="miemie.polisher:update"]'),'newer package');await u.action('miemie.polisher:update');
     await until(()=>u.h.__MieMieHub.extensions.get('miemie.polisher')?.manifest.version===metadata.version&&u.h.__MieMieHub.extensions.get('miemie.polisher')?.enabled,'upgraded iframe activation');await u.drain();
-    assert.deepEqual(u.installed(),{...before,content:polisherArtifact.content,name:'User renamed Polisher '+metadata.version});assert.deepEqual(JSON.parse(await u.backups.at(-1).blob.text()),before);assert.equal(JSON.stringify(u.vars),vars);assert.equal(u.h.localStorage.getItem('meeme_translation_key_v1'),key);assert.equal(JSON.stringify(u.worldbook),worldbook);assert.deepEqual(u.trees()[0],u.other);assert.equal(u.h.__fixtureOtherStarts,1);
+    assert.deepEqual(u.installed(),{...before,content:polisherArtifact.content,name:'User renamed Polisher '+metadata.version});assert.deepEqual(JSON.parse(await u.backups.at(-1).blob.text()),before);
+    // Tool startup migrates built-in templates. Check the exact pre-start
+    // data and compare the tool's full initialized store against a fresh run.
+    assert.deepEqual(u.polisherStarts,[vars]);assert.deepEqual(u.vars,freshVars);
+    assert.equal(u.h.localStorage.getItem('meeme_translation_key_v1'),key);assert.equal(JSON.stringify(u.worldbook),worldbook);assert.deepEqual(u.trees()[0],u.other);assert.equal(u.h.__fixtureOtherStarts,1);
     await u.h.__MieMieHub.open();u.click('[data-hub-app="miemie.polisher"]');await until(()=>u.q('#meeme-translation section')?.hidden===false,'updated Launcher UI');assert.equal(u.q('[data-key]').value,'fixture-not-real-api-key');assert.equal(u.q('[data-pre-text]').value,'Fixture pre prompt');assert.equal(u.vars.meeme_translation_v1.backups.length,1);
     const artLine=polisherArtifact.content.split('\n').find(line=>line.startsWith('const POLISHER_ASSETS='));const expectedIcon=JSON.parse(artLine.slice('const POLISHER_ASSETS='.length,-1)).icon;
     assert.equal(u.q('[data-hub-app="miemie.polisher"] img').src,expectedIcon);assert.equal(u.q('#meeme-translation [data-tool-icon]').src,expectedIcon);
@@ -229,7 +264,9 @@ try {
     assert.equal(u.d.querySelectorAll('#meeme-translation').length,1);assert.equal(JSON.stringify(u.vars),vars);assert.equal(u.h.localStorage.getItem('meeme_translation_key_v1'),key);
   });
   await check('Registry offline leaves real installed package, timeline and local settings usable',async()=>{
-    await u.h.__MieMieHub.open();u.click('[data-hub-app="settings"]');await tick();assert.equal(u.q('[data-hub-developer-settings]'),null);u.registryOffline();await u.center('discover');await until(()=>u.q('[data-hub-panel="extension-center"]').textContent.includes('扩展目录无法连接'),'offline Catalog message');
+    await u.h.__MieMieHub.open();u.click('[data-hub-app="settings"]');await tick();assert.equal(u.q('[data-hub-developer-settings]'),null);u.registryOffline();await u.center('discover');
+    // Explicit search bypasses the public catalog snapshot.
+    u.click('.mm-catalog-search button[type=submit]');await until(()=>u.q('[data-hub-panel="extension-center"]').textContent.includes('扩展目录无法连接'),'offline Catalog message');
     checkTimeline(u.h);assert.equal(u.h.__MieMieHub.extensions.get('miemie.polisher').enabled,true);await u.center('installed');assert.ok(u.q('[data-extension-id="miemie.polisher"]'));
   });
   await check('real Shortcut and Standalone artifacts produce identical native motion and narrow geometry',async()=>{
@@ -282,13 +319,13 @@ try {
   await u.close();activeFixture=null;
   const failed=activeFixture=await fixture({cors:true});
   await check('real center displays CORS/readability failure without partial script installation',async()=>{
-    await failed.center();failed.q('[aria-label="GitHub Repository URL"]').value=repoURL;await failed.action('github:preview');await until(()=>failed.q('[data-hub-panel="extension-center"]').textContent.match(/安全下载服务暂(?:不可用|时无法连接)/),'safe download service error');assert.equal(failed.installed(),undefined);assert.equal(failed.writes.length,0);checkTimeline(failed.h);await failed.h.__MieMieHub.open();assert.ok(failed.q('[data-hub-app="settings"]'));
+    await failed.center();await failed.previewRepo();await until(()=>failed.q('[data-hub-panel="extension-center"]').textContent.match(/安全下载服务暂(?:不可用|时无法连接)/),'safe download service error');assert.equal(failed.installed(),undefined);assert.equal(failed.writes.length,0);checkTimeline(failed.h);await failed.h.__MieMieHub.open();assert.ok(failed.q('[data-hub-app="settings"]'));
   });
   await failed.close();activeFixture=null;
   const bad=activeFixture=await fixture({corrupt:true});
   await check('corrupt package bytes fail integrity verification after UI install click without writing any host script',async()=>{
-    await bad.center();bad.q('[aria-label="GitHub Repository URL"]').value=repoURL;await bad.action('github:preview');await until(()=>bad.q('[data-action="package:install"]'),'corrupt package preview');await bad.action('package:install');
-    await until(()=>bad.q('[data-hub-panel="extension-center"]').textContent.includes('digest 校验失败'),'integrity error');assert.equal(bad.installed(),undefined);assert.equal(bad.writes.length,0);assert.equal(bad.backups.length,0);assert.equal(bad.h.__MieMieHub.extensions.get('miemie.polisher'),null);assert.deepEqual(bad.trees()[0],bad.other);
+    await bad.center();await bad.previewRepo();await until(()=>bad.q('[data-action="package:install"]'),'corrupt package preview');await bad.action('package:install');
+    await until(()=>bad.q('[data-hub-panel="extension-center"]').textContent.includes('安装文件校验未通过'),'integrity error');assert.equal(bad.installed(),undefined);assert.equal(bad.writes.length,0);assert.equal(bad.backups.length,0);assert.equal(bad.h.__MieMieHub.extensions.get('miemie.polisher'),null);assert.deepEqual(bad.trees()[0],bad.other);
   });
   await bad.close();activeFixture=null;
   if(oldHubBytes){

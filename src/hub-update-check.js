@@ -1,9 +1,9 @@
 import {registryBaseURL} from './registry-client.js';
 
 // Public Hub release metadata only. No host data, credentials or asset downloads.
+export const HUB_REPOSITORY = 'https://github.com/SheepSheepLab/MieMie-Hub';
 export const HUB_RELEASES_API = 'https://api.github.com/repos/SheepSheepLab/MieMie-Hub/releases';
-export const HUB_UPDATE_TIMEOUT_MS = 15000;
-const RELEASE_PAGE_SIZE = 100, MAX_RELEASE_PAGES = 10;
+export const RELEASE_PAGE_SIZE = 100;
 
 export function parseSemVer(value) {
   if (typeof value !== 'string') return null;
@@ -51,6 +51,55 @@ export function isGitHubAssetResponseURL(value) {
     ['api.github.com', 'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(url.hostname);
 }
 
+// A slow public GET may still be our only usable route. Inactivity can start
+// the locked mirror, never declare the operation failed or repeat a write.
+export function readPublicRoutes(direct, relay, {signal, idle, canRelay, transient}) {
+  signal?.throwIfAborted();
+  const primary = new AbortController(), alternate = new AbortController();
+  const child = controller => signal && typeof globalThis.AbortSignal?.any === 'function'
+    ? AbortSignal.any([controller.signal,signal]) : controller.signal;
+  return new Promise((resolve,reject) => {
+    let timer, started=false, finished=false, directFailed=false, relayFailure;
+    const stop = () => {
+      if (finished) return;
+      finished=true; clearTimeout(timer);
+      signal?.removeEventListener('abort',cancel);
+      primary.abort(); alternate.abort();
+      reject(signal?.reason ?? failure('cancelled','已取消下载。'));
+    };
+    const cancel = () => stop();
+    function finish(result,error,loser) {
+      if(finished)return;
+      finished=true;clearTimeout(timer);signal?.removeEventListener('abort',cancel);
+      loser?.abort();
+      if(error)reject(error);else resolve(result);
+    }
+    const tryRelay = async () => {
+      if (finished || started) return;
+      started=true;clearTimeout(timer);
+      try {finish(await relay(child(alternate)),null,primary);}
+      catch(error) {
+        if (finished) return;
+        if (directFailed || !transient(error)) finish(null,error,primary);
+        else relayFailure=error;
+      }
+    };
+    const progress = () => {
+      if (finished || started) return;
+      clearTimeout(timer);timer=setTimeout(tryRelay,idle);
+    };
+    signal?.addEventListener('abort',cancel,{once:true});
+    progress();
+    Promise.resolve().then(()=>{signal?.throwIfAborted();return direct(child(primary),progress);}).then(value=>finish(value,null,alternate),error=>{
+      if(finished)return;
+      directFailed=true;
+      if(!canRelay(error))finish(null,error,alternate);
+      else if(relayFailure)finish(null,relayFailure,alternate);
+      else void tryRelay();
+    });
+  });
+}
+
 export async function requestPublicGitHubRelease(request, url, init, registryBase) {
   const base = registryBaseURL(registryBase);
   if (!base) return request(url, init);
@@ -60,29 +109,33 @@ export async function requestPublicGitHubRelease(request, url, init, registryBas
     throw failure('release-route', 'GitHub Release 查询地址无效。');
   }
   const endpoint = base + '/api/github' + github.pathname + github.search;
-  const {signal} = init;
-  const direct = new AbortController();
-  signal?.throwIfAborted();
-  let interrupt;
-  const interrupted = new Promise((_, reject) => {
-    interrupt = () => {direct.abort();reject(Error('GitHub direct request interrupted'));};
-  });
-  signal?.addEventListener('abort', interrupt, {once:true});
-  const timer = setTimeout(interrupt, 3500);
-  try {
-    const response = await Promise.race([request(url, {...init, signal:direct.signal}), interrupted]);
+  return readPublicRoutes(async signal=>{
+    const response=await request(url,{...init,signal});
     if (!isGitHubAccessDenied(response)) return response;
-    void response.body?.cancel().catch(() => {});
-  } catch (_) {
-    signal?.throwIfAborted();
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', interrupt);
-  }
-  signal?.throwIfAborted();
-  const response = await request(endpoint, {...init, headers:{Accept:'application/json'}, credentials:'omit', redirect:'error'});
-  if (response?.url !== endpoint || response.redirected) throw failure('release-route', '在线服务返回了意外的 Release 地址。');
-  return response;
+    void response.body?.cancel().catch(()=>{});
+    throw failure('access','GitHub 暂时无法读取这个公开版本。');
+  },async signal=>{
+    const response=await request(endpoint,{...init,signal,headers:{Accept:'application/json'},credentials:'omit',redirect:'error'});
+    if(response?.url!==endpoint||response.redirected)throw failure('release-route','在线服务返回了意外的 Release 地址。');
+    if(!response.ok){
+      void response.body?.cancel().catch(()=>{});
+      throw failure('relay-unavailable','在线服务返回 HTTP '+response.status+'，未能获取公开版本。');
+    }
+    return response;
+  },{signal:init.signal,idle:3500,canRelay:()=>true,transient:error=>error?.code!=='release-route'});
+}
+
+export function createGitHubReleasePageTracker() {
+  const seen = new Set();
+  return function isRepeated(releases) {
+    if (releases.length !== RELEASE_PAGE_SIZE) return false;
+    const ids = releases.map(release => release?.id);
+    if (ids.some(id => !Number.isSafeInteger(id) || id <= 0)) return false;
+    const page = ids.join(',');
+    if (seen.has(page)) return true;
+    seen.add(page);
+    return false;
+  };
 }
 
 export function selectLatestRelease(releases) {
@@ -97,16 +150,17 @@ export function selectLatestRelease(releases) {
   return latest;
 }
 
-export function createHubUpdateChecker({currentVersion, fetch: request = (...args) => globalThis.fetch(...args),
-  timeoutMs = HUB_UPDATE_TIMEOUT_MS, getRegistryBaseURL = () => '', onChange = () => {}}) {
+export function createHubUpdateChecker({currentVersion, projectInfo, fetch: request = (...args) => globalThis.fetch(...args),
+  getRegistryBaseURL = () => '', onChange = () => {}}) {
   let state = {status: 'unchecked', latestVersion: null, error: ''}, pending = null, disposed = false;
   const current = parseSemVer(currentVersion);
   function publish(next) { state = next; onChange({...state}); return {...state}; }
   async function query(signal) {
     if (!current) throw failure('invalid-version', '当前 Hub 版本格式异常。');
     const base = getRegistryBaseURL();
-    let latest = null;
-    for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const repeated = createGitHubReleasePageTracker();
+    let latest = null, selected;
+    for (let page = 1; ; page++) {
       signal.throwIfAborted();
       // Build every page URL locally; never follow response URLs or redirects.
       const response = await requestPublicGitHubRelease(request, HUB_RELEASES_API + '?per_page=' + RELEASE_PAGE_SIZE + '&page=' + page, {
@@ -123,37 +177,43 @@ export function createHubUpdateChecker({currentVersion, fetch: request = (...arg
       signal.throwIfAborted();
       const candidate = selectLatestRelease(releases);
       if (releases.length > RELEASE_PAGE_SIZE) throw failure('invalid-data', 'GitHub 返回的数据格式异常，请稍后重试。');
-      if (candidate && (!latest || compareSemVer(candidate, latest) > 0)) latest = candidate;
+      if (repeated(releases)) throw failure('release', 'GitHub 返回了重复的 Release 页，未完成检查，请稍后重试。');
+      if (projectInfo) {
+        const installed=releases.find(row=>row?.draft===false && row.tag_name==='v'+current.version);
+        if (installed) projectInfo.captureRelease(HUB_REPOSITORY,installed);
+      }
+      if (candidate && (!latest || compareSemVer(candidate, latest) > 0)) {
+        latest=candidate;
+        if (projectInfo) selected=releases.find(row=>row?.id===latest.releaseId && row.tag_name===latest.tag);
+      }
       if (releases.length < RELEASE_PAGE_SIZE) {
         if (!latest) throw failure('no-release', '未找到有效的 Hub Release，请稍后重试。');
+        if (selected) projectInfo.captureRelease(HUB_REPOSITORY,selected);
         const order = compareSemVer(current, latest);
         return {status: order < 0 ? 'available' : order > 0 ? 'ahead' : 'current', latestVersion: latest.version, error: '',
           targetRelease: latest.releaseId ? {releaseId: latest.releaseId, version: latest.version, tag: latest.tag} : null};
       }
     }
-    // Never claim to be current after examining only part of the release list.
-    throw failure('page-limit', 'Release 列表过长，未能完成检查，请稍后重试。');
   }
   function check() {
     if (disposed) return Promise.resolve({status: 'cancelled'});
     if (pending) return pending.promise;
     const controller = new AbortController(), task = {controller};
     const cancelled = new Promise((_, reject) => {
-      task.cancel = error => { reject(error); controller.abort(); clearTimeout(task.timer); };
+      task.cancel = error => { reject(error); controller.abort(); };
     });
     pending = task;
     // Settle even if a host fetch wrapper ignores AbortSignal or its JSON stalls.
     task.promise = Promise.race([Promise.resolve().then(() => query(controller.signal)), cancelled])
       .then(result => disposed ? {status: 'cancelled'} : publish(result))
-      .catch(error => disposed ? {status: 'cancelled'} : publish({status: 'failed', latestVersion: null,
+      .catch(error => disposed ? {status: 'cancelled'} : controller.signal.aborted ? publish({status:'cancelled', latestVersion:null, error:''}) : publish({status: 'failed', latestVersion: null,
         error: error?.hubUpdateError ? error.message : '网络不可用或 GitHub API 无法连接，请稍后重试。'}))
-      .finally(() => {clearTimeout(task.timer); if (pending === task) pending = null;});
-    task.timer = setTimeout(() => task.cancel(failure('timeout', '检查超时，请稍后重试。')), timeoutMs);
+      .finally(() => {if (pending === task) pending = null;});
     publish({status: 'checking', latestVersion: null, error: ''});
     return task.promise;
   }
   return {
-    check, getState: () => ({...state}),
+    check, cancel: () => pending?.cancel(failure('cancelled', '检查已取消。')), getState: () => ({...state}),
     dispose() {
       if (disposed) return;
       disposed = true; onChange = () => {};

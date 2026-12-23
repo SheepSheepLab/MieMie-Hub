@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MieMie Hub · 通知中心本地验收</title>
+<style>
+    :root { color-scheme: dark; --topBarBlockSize: 43px; --bottomFormBlockSize: 80px; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: #e8def2; background: #120f1a; font: 14px/1.55 system-ui,sans-serif; }
+    #top-settings-holder { display:flex; align-items:center; gap:16px; padding:0 18px; height:var(--topBarBlockSize); background:#20182b; border-bottom:1px solid #b495ff26; }
+    #top-settings-holder small { margin-left:auto; color:#baaccf; }
+    main { max-width: 846px; margin: 54px auto 0; padding: 0 12px; }
+    h1 { margin:0 0 15px; font-size:18px; font-weight:650; }
+    #chat { height: 265px; overflow: auto; border:1px solid #b495ff24; border-radius:14px; background:#221a2c; padding:13px; }
+    #chat p { margin:10px 0; border-radius:9px; border:1px solid #b495ff26; padding:11px; background:#2a2038; color:#d8c9ea; }
+    #chat p:nth-child(even) { margin-left:12%; background:#322541; }
+    #chat strong { display:block; color:#bda2df; font-size:11px; }
+    .mes { min-height:70px; }
+    footer { position:fixed; bottom:0; inset-inline:0; z-index:10; padding:9px max(12px, calc((100vw - 820px) / 2)); background:#1d1628; border-top:1px solid #b495ff26; }
+    .controls { display:flex; align-items:center; gap:6px; overflow:auto; padding:2px 1px 5px; white-space:nowrap; scrollbar-width:thin; }
+    .controls button, .send button { padding:4px 9px; border:1px solid #b495ff36; border-radius:8px; background:#2b203c; color:#eadff6; font:inherit; font-size:12px; cursor:pointer; }
+    .controls button:focus-visible { outline:2px solid #dcc3ff; }
+    .send { display:flex; gap:8px; }
+    .send input { min-width:0; flex: 1; padding:6px 9px; border:1px solid #b495ff36; border-radius:7px; background:#251d30; color:#fff; font:inherit; }
+    [data-review-preset-panel]:not([hidden]) { display: flex; }
+    iframe { display:none; }
+</style>
+<header id="top-settings-holder"><strong>咩咩 · 本地验收</strong><span>聊天 A</span><small id="fixture-state">正在加载候选构建</small></header>
+<main>
+    <h1>聊天 A</h1>
+    <section id="chat" aria-label="隔离聊天背景">
+        <p><strong>旁白</strong>雨沿着钟楼的瓦片落下，守夜人把最后一盏灯放到了门外。</p>
+        <p><strong>我</strong>我把信翻到背面，借着灯辨别蜡印上的记号。</p>
+        <p><strong>旁白</strong>那是一艘泊在雨港的小船。封口的蜡还没有冷却。</p>
+        <p><strong>我</strong>我在窗台上等了片刻，雨声慢慢盖过了街上的脚步。</p>
+    </section>
+</main>
+<footer>
+    <nav class="controls" aria-label="验收样例">
+        <button data-tasks="0">待机</button>
+        <button data-tasks="1">1 条任务</button>
+        <button data-tasks="3">3 条任务</button>
+        <button data-tasks="4">4 条任务</button>
+        <button data-tasks="5">5 条任务</button>
+        <button data-fixture="preview">临时预告</button>
+        <button data-fixture="native">原生回复</button>
+        <button data-fixture="panel">作者内容</button>
+        <button data-fixture="complete">完成任务</button>
+        <button data-fixture="reset">重置样例</button>
+    </nav>
+    <form class="send"><input aria-label="测试聊天输入框" placeholder="输入聊天消息…"><button type="button">发送</button></form>
+</footer>
+<script type="module" src="/review.js"></script>
+</html>

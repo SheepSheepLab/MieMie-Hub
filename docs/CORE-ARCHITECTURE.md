@@ -181,3 +181,9 @@ Surface Lease 对应一次 Hub 打开请求；Native Lease 对应原生展示控
 Lifecycle Handoff 在停用、来源撤回和 Hub 退出时先同步撤销能力，再进行有界异步清理；`miemie:hub-disposed` 的同步通知与 `whenDisposed` 的异步完成边界分别保留。Hub 退出只交还自己借用的根节点状态；业务资源、草稿和独立存储由扩展管理。Back Navigation 只在 Hub Surface 中委托可选处理器；返回与显式关闭不同，内部层级由扩展自己维护。
 
 Native Behavior Non-Interference 是展示所有权的架构要求：获得 Native 所有权后，第三方已有、未知及未来新增的原生交互不应无故被 Hub 改变。Hub 不需要枚举这些功能，也不因第三方增加交互而要求 Core 增加适配分支；它只管理必要的展示所有权、生命周期和系统边界。原生事件按声明的根节点、入口、焦点子树或 provider 的 `ownsEvent` 交还扩展，不扫描业务 DOM。Hub 系统前景和指针遮罩不等于获得 Native 键盘／内部 Back 的控制权；浏览器 top-layer 仍遵循浏览器规则。测试结果只证明已覆盖的产品与环境，不承诺未知第三方实现没有缺陷。
+
+## 2027.1.0 · 随包时间线的版本与许可页面
+
+咩咩时间线切换器（`miemie.timeline`）随 Hub 安装和更新。在 `packaging/bundled-extensions.json` 中声明 `"versionSource": "hub"` 后，构建工具从 Hub 的 `package.json` 读取产品版本，写入随包 Manifest 的 `version`。Runtime 注册、Hub 内置扩展清单和时间线「关于与许可」页共用这份构建结果。构建不回写源码清单，未声明该选项的扩展仍使用自己的版本。`apiVersion` 独立表示 [Extension API](EXTENSION-API.md) 的兼容版本，当前为 2。
+
+时间线的头像和标题打开独立的「关于与许可」页。扩展目录中的 `about.json` 提供项目介绍、致谢与代码来源，构建时复用 Hub 的页面组件、许可证和品牌文件。浏览这些内容无需读取世界书或请求远端数据。时间线沿用原有 Surface 与返回处理器，关闭许可详情时先回到概览，再返回时间线主面板。

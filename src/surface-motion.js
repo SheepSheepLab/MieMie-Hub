@@ -16,8 +16,7 @@ export function createSurfaceMotion({host,shell,launcher}) {
  function collapsed(panel,origin){
   const r=panel.getBoundingClientRect(),o=launcher.originRect(origin);
   if(!o||!r.width||!r.height)return {transform:'translate(0,'+SURFACE_TUNING.fallbackOffset+'px) scale('+SURFACE_TUNING.fallbackScale+')',opacity:0};
-  // Keep an opaque shared surface all the way to the icon; clipping also works
-  // when an Extension has an !important panel border-radius of its own.
+  // Clip at the icon even when an Extension sets its own panel border-radius.
   return {transform:'translate('+(o.left-r.left)+'px,'+(o.top-r.top)+'px) scale('+o.width/r.width+','+o.height/r.height+')',opacity:1,clipPath:'inset(0 round '+'50%'+')'};
  }
  async function animate(element,frames,options){
@@ -34,7 +33,8 @@ export function createSurfaceMotion({host,shell,launcher}) {
   const source=art.querySelector('img');
   if(source){
    const image=doc.createElement('img');image.src=source.currentSrc||source.src;image.alt='';image.draggable=false;image.referrerPolicy='no-referrer';
-   Object.assign(image.style,{all:'initial',display:'block',width:'100%',height:'100%',objectFit:'fill'});face.append(image);
+   const size=art.classList.contains('mm-launcher-symbol')?'53%':'100%';
+   Object.assign(image.style,{all:'initial',display:'block',width:size,height:size,objectFit:'fill'});face.append(image);
   }else{
    const glyph=doc.createElement('span');glyph.textContent=art.textContent;
    Object.assign(glyph.style,{all:'initial',color:style.color,fontFamily:artStyle.fontFamily,fontSize:(parseFloat(artStyle.fontSize)||28)*r.width/(button.offsetWidth||o.width)+'px',lineHeight:'1',transform:'scaleY('+(o.width/r.width)/(o.height/r.height)+')'});face.append(glyph);
@@ -60,22 +60,33 @@ export function createSurfaceMotion({host,shell,launcher}) {
    if(cleaned)return;const from=face.getBoundingClientRect(),to=target.getBoundingClientRect();if(!from.width||!to.width){cleanup();return;}
    const raw=theme.getPropertyValue('--mie-motion-hero').trim(),options={duration:parseFloat(raw)*(raw.endsWith('ms')?1:1000)||0,easing:theme.getPropertyValue('--mie-ease-hero').trim()||'ease'};
    const destination=`translate(${to.left+to.width/2-from.left-from.width/2}px,${to.top+to.height/2-from.top-from.height/2}px) scale(${to.width/from.width},${to.height/from.height})`;
-   try{await Promise.all([
+   await Promise.all([
     animate(face,[{transform:'none',clipPath:'circle(49%)'},{transform:'none',clipPath:'circle(49%)',offset:.16},{transform:destination,clipPath:'circle(71%)'}],options),
     animate(veil,[{opacity:1},{opacity:1,offset:.16},{opacity:0}],{...options,easing:'ease-in-out'}),
-   ]);}finally{cleanup();}
+   ]);
   }};
  }
  async function surfaceMotion(panel,origin,opening){
   if(!panel.animate||host.matchMedia?.('(prefers-reduced-motion: reduce)').matches)return;
-  const epoch=generation,header=opening?panel.querySelector('[data-tool-icon]'):null;
-  const children=[...panel.children],small=collapsed(panel,origin),radius=host.getComputedStyle(panel).borderRadius||'16px';
+  const epoch=generation;
+  const sidebarClose=!opening&&origin?.source==='sidebar';
+  const header=opening?panel.querySelector('[data-tool-icon]'):null;
+  const children=sidebarClose?[]:[...panel.children];
+  const small=collapsed(panel,origin),radius=host.getComputedStyle(panel).borderRadius||'16px';
   const large={transform:'none',opacity:1,clipPath:'inset(0 round '+radius+')'},options=motion(opening?'open':'close');
   const hero=header?prepareHeader(panel,header):null;
+  // The sidebar return uses the standalone floating ball's single window track.
+  if(sidebarClose)shell.root.removeAttribute('data-sidebar-cover');
+  try{
+   await flySurface(panel,origin,children,sidebarClose?{...small,opacity:0}:small,large,options,opening,!hero&&!sidebarClose);
+   if(hero&&epoch===generation)await hero.land();
+  }finally{hero?.cleanup();}
+ }
+ async function flySurface(panel,origin,children,small,large,options,opening,showSourceFace){
   const previous=['transform-origin','overflow'].map(key=>[key,panel.style.getPropertyValue(key),panel.style.getPropertyPriority(key)]);
   panel.style.setProperty('transform-origin','0 0');panel.style.setProperty('overflow','hidden');
-  const visual=hero?null:surfaceFace(panel,origin),visibility=visual?.button?.style.getPropertyValue('visibility'),priority=visual?.button?.style.getPropertyPriority('visibility');
-  visual?.button?.style.setProperty('visibility','hidden');
+  const visual=showSourceFace?surfaceFace(panel,origin):null,visibility=visual?.button?.style.getPropertyValue('visibility'),priority=visual?.button?.style.getPropertyPriority('visibility');
+  if(origin?.source!=='sidebar')visual?.button?.style.setProperty('visibility','hidden');
   let cleaned=false;
   function cleanup(){
    if(cleaned)return;cleaned=true;visual?.face.remove();
@@ -90,9 +101,8 @@ export function createSurfaceMotion({host,shell,launcher}) {
     ...children.map(child=>animate(child,opening?[{opacity:0},{opacity:0,offset:SURFACE_TUNING.contentEnterStart},{opacity:1,offset:SURFACE_TUNING.contentEnterEnd},{opacity:1}]:[{opacity:1},{opacity:0,offset:SURFACE_TUNING.contentExitEnd},{opacity:0}],options)),
     ...(visual?[animate(visual.face,opening?[{opacity:1},{opacity:0,offset:SURFACE_TUNING.faceEnterEnd},{opacity:0}]:[{opacity:0},{opacity:0,offset:SURFACE_TUNING.faceExitStart},{opacity:1,offset:SURFACE_TUNING.faceExitEnd},{opacity:1}],options)]:[]),
    ]);
-  }catch(error){hero?.cleanup();throw error;}finally{cleanup();}
-  try{if(hero&&epoch===generation)await hero.land();}finally{hero?.cleanup();}
+  }finally{cleanup();}
  }
 
- return {run:surfaceMotion,cancel:cancelAnimations};
+ return {run:surfaceMotion,cancel:cancelAnimations,dispose:cancelAnimations};
 }

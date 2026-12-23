@@ -12,6 +12,31 @@ test('outside pointer, scroll, resize and disposal remove open menus and their l
  const f=setup(t);for(const event of ['pointerdown','scroll','resize']){f.trigger.click();(event==='resize'?f.host:f.doc.body).dispatchEvent(new f.host.Event(event,{bubbles:true}));assert.equal(f.doc.querySelector('[role=listbox]'),null);}
  f.trigger.click();f.choices.dispose();assert.equal(f.doc.querySelector('[role=listbox]'),null);f.key('Escape');
 });
+test('resetting a long URL on blur never dismisses a different picker, but scrolling the panel does',t=>{
+ const f=setup(t);
+ const input=f.doc.createElement('input');
+ input.type='url';input.value='https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333';
+ f.form.prepend(input);input.focus();f.trigger.click();
+ input.dispatchEvent(new f.host.Event('scroll'));
+ const menu=f.doc.querySelector('[role=listbox]');
+ assert.ok(menu);assert.equal(f.trigger.getAttribute('aria-expanded'),'true');
+ menu.dispatchEvent(new f.host.Event('scroll'));
+ assert.equal(f.doc.querySelector('[role=listbox]'),menu);
+ f.form.closest('.mm-center-main').dispatchEvent(new f.host.Event('scroll'));
+ assert.equal(f.doc.querySelector('[role=listbox]'),null);
+});
+test('submission options stay clear of the floating controls, even beside the capsule',t=>{
+ const f=setup(t),footer=f.doc.createElement('footer');
+ footer.className='mm-hub-capsule-wrap';f.form.append(footer);
+ footer.getBoundingClientRect=()=>({top:392,bottom:438,height:46});
+ f.form.closest('.mm-center-main').getBoundingClientRect=()=>({top:100,bottom:450});
+ f.trigger.getBoundingClientRect=()=>({top:240,bottom:284});f.trigger.click();
+ let menu=f.doc.querySelector('[role=listbox]');
+ assert.equal(menu.dataset.side,'above');assert.equal(menu.style.maxHeight,'132px');
+ f.key('Escape');f.trigger.getBoundingClientRect=()=>({top:406,bottom:450});f.trigger.click();
+ menu=f.doc.querySelector('[role=listbox]');
+ assert.equal(menu.dataset.side,'above');assert.match(menu.style.bottom,/18px/);
+});
 test('short popup above uses bottom anchoring and fits the available panel space',t=>{
  const f=setup(t);f.trigger.getBoundingClientRect=()=>({top:400,bottom:444});f.form.closest('.mm-center-main').getBoundingClientRect=()=>({top:100,bottom:460});f.trigger.click();const menu=f.doc.querySelector('[role=listbox]');assert.equal(menu.dataset.side,'above');assert.equal(menu.style.maxHeight,'280px');f.key('Escape');f.trigger.getBoundingClientRect=()=>({top:110,bottom:154});f.trigger.click();assert.equal(f.doc.querySelector('[role=listbox]').dataset.side,'below');
 });

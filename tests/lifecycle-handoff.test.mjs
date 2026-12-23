@@ -43,9 +43,9 @@ test('unloading a waiting successor cancels startup; multiple waiting candidates
  const f=await fixture(t),panel=f.doc.createElement('section');f.doc.body.append(panel);let finish;const gate=new Promise(r=>finish=r);const app=await provide(f,'test.handoff.wait',panel,()=>gate);f.stop(f.frame);const cancelled=await f.mount(false);f.stop(cancelled);finish();await app.hub.whenDisposed;await tick();assert.equal(f.host.__MieMieHub,undefined);
  await f.mount();const second=f.host.__MieMieHub;let finish2;const gate2=new Promise(r=>finish2=r);const another=await provide(f,'test.handoff.wait2',panel,()=>gate2);const active=f.doc.querySelectorAll('iframe')[2];f.stop(active);assert.equal(another.hub,second);await f.mount(false);await f.mount(false);finish2();await second.whenDisposed;await tick();assert.equal(f.doc.querySelectorAll('.ts-orb').length,1);assert.ok(f.host.__MieMieHub);
 });
-test('existing cleanup timeout survives removal of the old Hub iframe and unblocks its successor',async t=>{
+test('actual removal of the old Hub iframe releases a lost cleanup continuation and unblocks its successor',async t=>{
  const f=await fixture(t),panel=f.doc.createElement('section');f.doc.body.append(panel);const app=await provide(f,'test.handoff.timeout',panel,()=>new Promise(()=>{}));
  f.stop(f.frame);f.frame.remove();await f.mount(false);assert.equal(f.host.__MieMieHub,undefined);
- let deadline;try{await Promise.race([app.hub.whenDisposed,new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('cleanup timeout was lost with old iframe')),4500);})]);}finally{clearTimeout(deadline);}
+ let deadline;try{await Promise.race([app.hub.whenDisposed,new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('lost iframe held the successor')),4500);})]);}finally{clearTimeout(deadline);}
  await tick();assert.ok(f.host.__MieMieHub);assert.notEqual(f.host.__MieMieHub,app.hub);assert.equal(f.doc.querySelectorAll('.ts-orb').length,1);assert.equal(f.host.__MieMieHubDisposal,undefined);
 });

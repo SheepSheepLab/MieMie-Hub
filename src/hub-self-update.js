@@ -9,8 +9,6 @@ import {parseHubBuildIdentity} from './hub-script-host.js';
 export const HUB_UPDATE_REPOSITORY_API = 'https://api.github.com/repos/SheepSheepLab/MieMie-Hub';
 export const HUB_UPDATE_PACKAGE_ID = 'e85cd9a3-6352-4b23-938a-6c94d826b4d3';
 export const HUB_UPDATE_PENDING_KEY = 'miemie_hub_update_pending_v1';
-export const HUB_UPDATE_METADATA_LIMIT = 64 * 1024;
-export const HUB_UPDATE_ASSET_LIMIT = 16 * 1024 * 1024;
 const hubUpdateHashPattern = /^[a-f0-9]{64}$(?![\s\S])/;
 const hubUpdateVersionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$(?![\s\S])/;
 const hubUpdateBusyStates = new Set(['preparing', 'downloading', 'verifying', 'installing', 'awaiting-reload', 'confirming']);
@@ -25,27 +23,21 @@ export async function hashHubUpdateBytes(bytes, crypto = globalThis.crypto) {
   return [...new Uint8Array(result)].map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
-async function hubUpdateDeadline(action, milliseconds, parentSignal) {
-  parentSignal?.throwIfAborted();
-  const controller = new AbortController();
-  let timer, cancel;
-  const cancelled = new Promise((_, reject) => { cancel = error => {controller.abort(error); reject(error);}; });
-  const onAbort = () => cancel(hubUpdateFail('cancelled', '更新已取消。'));
-  parentSignal?.addEventListener('abort', onAbort, {once: true});
-  timer = setTimeout(() => cancel(hubUpdateFail('timeout', '更新请求超时；未确认安装成功，请重试。')), milliseconds);
-  try { return await Promise.race([Promise.resolve().then(() => action(controller.signal)), cancelled]); }
-  finally {clearTimeout(timer); parentSignal?.removeEventListener('abort', onAbort);}
-}
-
-async function hubUpdateReadBytes(response, limit, signal, expectedSize, allowError = false) {
+async function hubUpdateReadBytes(response, limit, signal, expectedSize, allowError = false, onBytes = () => {}) {
   if ((!response?.ok && !allowError) || response.type === 'opaque' || response.type === 'opaqueredirect') {
     throw hubUpdateFail('http', '无法读取更新文件' + (response?.status ? '（HTTP ' + response.status + '）' : '') + '。');
   }
   const length = response.headers?.get('content-length');
-  if (length && (!/^\d+$/.test(length) || Number(length) > limit)) throw hubUpdateFail('size', '更新响应超过大小限制。');
-  // Require streaming: an unbounded arrayBuffer fallback could allocate arbitrary
-  // memory before the size check, even if a server omits Content-Length.
-  if (!response.body?.getReader) throw hubUpdateFail('stream', '当前浏览器不支持安全读取更新文件。');
+  if (length && (!/^\d+$/.test(length) || (limit !== undefined && Number(length) > limit))) throw hubUpdateFail('size', '更新响应的长度无效。');
+  // Keep streaming cancellable and check declared release lengths as bytes arrive.
+  if (!response.body?.getReader) {
+    if (typeof response.arrayBuffer !== 'function') throw hubUpdateFail('stream', '宿主未提供二进制响应读取接口。');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    signal.throwIfAborted();
+    if (!bytes.length || (limit !== undefined && bytes.length > limit) || (expectedSize !== undefined && bytes.length !== expectedSize)) throw hubUpdateFail('size', '更新文件大小不符合发布记录。');
+    onBytes();
+    return bytes;
+  }
   const reader = response.body.getReader(), chunks = [];
   let size = 0;
   const onAbort = () => {void reader.cancel().catch(() => {});};
@@ -57,8 +49,8 @@ async function hubUpdateReadBytes(response, limit, signal, expectedSize, allowEr
       signal.throwIfAborted();
       if (done) break;
       size += value.byteLength;
-      if (size > limit || (expectedSize !== undefined && size > expectedSize)) throw hubUpdateFail('size', '更新文件大小不符合发布记录。');
-      chunks.push(value);
+      if ((limit !== undefined && size > limit) || (expectedSize !== undefined && size > expectedSize)) throw hubUpdateFail('size', '更新文件大小不符合发布记录。');
+      if (value.byteLength) {onBytes(); chunks.push(value);}
     }
   } finally {
     signal.removeEventListener('abort', onAbort);
@@ -75,9 +67,9 @@ function hubUpdateParseJSON(bytes) {
   catch (_) { throw hubUpdateFail('json', '更新文件不是有效的 UTF-8 JSON。'); }
 }
 
-function hubUpdateCheckAsset(asset, name, limit, tag) {
+function hubUpdateCheckAsset(asset, name, tag) {
   if (!hubUpdateObject(asset) || !hubUpdateId(asset.id) || asset.name !== name || asset.state !== 'uploaded' ||
-      !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > limit ||
+      !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
       typeof asset.digest !== 'string' || !/^sha256:[a-f0-9]{64}$(?![\s\S])/.test(asset.digest) ||
       asset.url !== HUB_UPDATE_REPOSITORY_API + '/releases/assets/' + asset.id ||
       asset.browser_download_url !== 'https://github.com/SheepSheepLab/MieMie-Hub/releases/download/' + tag + '/' + name) {
@@ -99,8 +91,8 @@ export function validateHubUpdateRelease(release, target) {
   };
   return {
     releaseId: target.releaseId, version: target.version, tag: target.tag,
-    asset: hubUpdateCheckAsset(exact(name), name, HUB_UPDATE_ASSET_LIMIT, target.tag),
-    metadata: hubUpdateCheckAsset(exact('MieMie-Hub-update.json'), 'MieMie-Hub-update.json', HUB_UPDATE_METADATA_LIMIT, target.tag),
+    asset: hubUpdateCheckAsset(exact(name), name, target.tag),
+    metadata: hubUpdateCheckAsset(exact('MieMie-Hub-update.json'), 'MieMie-Hub-update.json', target.tag),
   };
 }
 
@@ -121,7 +113,7 @@ export function validateHubUpdateMetadata(metadata, release) {
 }
 
 export async function validateHubUpdatePackage(bytes, metadata, crypto = globalThis.crypto) {
-  if (!bytes?.byteLength || bytes.byteLength > HUB_UPDATE_ASSET_LIMIT || bytes.byteLength !== metadata.asset.size ||
+  if (!bytes?.byteLength || bytes.byteLength !== metadata.asset.size ||
       await hashHubUpdateBytes(bytes, crypto) !== metadata.asset.sha256) throw hubUpdateFail('hash', 'Hub 文件大小或 SHA-256 不匹配；拒绝安装。');
   const script = hubUpdateParseJSON(bytes);
   if (!hubUpdateObject(script) || script.type !== 'script' || script.id !== HUB_UPDATE_PACKAGE_ID ||
@@ -143,7 +135,7 @@ export async function validateHubUpdatePackage(bytes, metadata, crypto = globalT
   return script;
 }
 
-async function hubUpdatePublicBytes(request, url, {signal, limit, size, binary = false, relay, registryBase = ''}) {
+async function hubUpdatePublicBytes(request, url, {signal, limit, size, binary = false, relay, registryBase = '', onBytes}) {
   let response, relayed = false;
   try {
     const init = {method: 'GET', headers: {Accept: binary ? 'application/octet-stream' : 'application/vnd.github+json'},
@@ -180,14 +172,14 @@ async function hubUpdatePublicBytes(request, url, {signal, limit, size, binary =
   if (binary && !relayed && !isGitHubAssetResponseURL(response?.url)) {
     throw hubUpdateFail('redirect', '更新附件跳转到不受支持的地址；拒绝安装。');
   }
-  return hubUpdateReadBytes(response, limit, signal, size);
+  return hubUpdateReadBytes(response, limit, signal, size, false, onBytes);
 }
 
 // Use only the local host's settings readback. TT exposes the same route via
 // its native bridge. No settings are written or sent to the download service.
 export function createHubSavedScriptReader({fetch: request, origin, getRequestHeaders, tauriTavern = false}) {
   const supportedOrigin = /^https?:\/\//.test(origin || '') || (tauriTavern && origin === 'tauri://localhost');
-  async function readMany(ids, signal) {
+  async function readMany(ids, signal, onProgress) {
     if (typeof request !== 'function' || typeof getRequestHeaders !== 'function' || !supportedOrigin) {
       throw hubUpdateFail('persistence', '宿主未提供保存确认接口；请保留恢复文件并手动确认。');
     }
@@ -198,10 +190,15 @@ export function createHubSavedScriptReader({fetch: request, origin, getRequestHe
     if (response?.status === 401 || response?.status === 403) {
       throw hubUpdateFail('host-session', '酒馆拒绝读取保存状态（HTTP ' + response.status + '）。请先备份未保存的编辑，刷新酒馆页面后重新检查更新。');
     }
+    if (response?.status === 503) {
+      void response.body?.cancel().catch(() => {});
+      throw Object.assign(hubUpdateFail('host-temporary', '酒馆暂时无法读取保存状态（HTTP 503）。'), {retryAfter:response.headers?.get('retry-after')});
+    }
     if (!response?.ok) {
       throw hubUpdateFail('persistence', '无法读取酒馆保存状态' + (response?.status ? '（HTTP ' + response.status + '）' : '') + '，尚未确认更新已保存。');
     }
-    const payload = hubUpdateParseJSON(await hubUpdateReadBytes(response, 64 * 1024 * 1024, signal));
+    onProgress?.();
+    const payload = hubUpdateParseJSON(await hubUpdateReadBytes(response, undefined, signal, undefined, false, onProgress));
     let settings;
     try { settings = JSON.parse(payload.settings); } catch (_) {throw hubUpdateFail('persistence', '无法读取宿主保存结果。');}
     const trees = settings?.extension_settings?.tavern_helper?.script?.scripts;
@@ -219,8 +216,8 @@ export function createHubSavedScriptReader({fetch: request, origin, getRequestHe
     visit(trees);
     return found;
   }
-  async function readSavedScript(id, signal) {
-    const result = (await readMany([id], signal)).get(id);
+  async function readSavedScript(id, signal, onProgress) {
+    const result = (await readMany([id], signal, onProgress)).get(id);
     if (result instanceof Error) throw result;
     return result ?? null;
   }
@@ -229,7 +226,7 @@ export function createHubSavedScriptReader({fetch: request, origin, getRequestHe
 
 function hubUpdatePendingValid(record) {
   return hubUpdateObject(record) && record.schemaVersion === 1 && (record.scriptFieldsVersion === undefined || record.scriptFieldsVersion === 1) && record.scope === 'global' &&
-    typeof record.id === 'string' && record.id.length > 0 && record.id.length <= 200 &&
+    typeof record.id === 'string' && record.id.length > 0 &&
     hubUpdateVersion(record.version) && hubUpdateVersion(record.previousVersion) &&
     hubUpdateId(record.releaseId) && hubUpdateId(record.assetId) &&
     ['contentSha256', 'assetSha256', 'previousContentSha256'].every(k => typeof record[k] === 'string' && hubUpdateHashPattern.test(record[k])) && Number.isFinite(record.createdAt);
@@ -237,10 +234,10 @@ function hubUpdatePendingValid(record) {
 
 export function createHubSelfUpdater({currentVersion, host, storage, backup, readSavedScript,
   fetch: request = (...args) => globalThis.fetch(...args), crypto = globalThis.crypto, getRegistryBaseURL = () => '',
-  metadataTimeoutMs = 15000, assetTimeoutMs = 60000, confirmationTimeoutMs = 15000, confirmationIntervalMs = 500,
+  watchHostSave, confirmationIntervalMs = 500,
   now = () => Date.now()}) {
   let state = {status: 'idle', error: '', targetVersion: null, backupRequested: false};
-  let task = null, disposed = false, reloadTimer;
+  let task = null, disposed = false;
   const listeners = new Set();
   function publish(next) {
     if (!disposed) {state = {...state, ...next}; for (const listener of listeners) {
@@ -253,7 +250,6 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
     try {value = storage.getItem(HUB_UPDATE_PENDING_KEY);}
     catch (_) {throw hubUpdateFail('storage', '无法读取更新交接状态；未执行新安装。');}
     if (!value) return null;
-    if (value.length > 4096) throw hubUpdateFail('pending', '更新交接记录异常，请先手动检查当前 Hub。');
     let pending;
     try {pending = JSON.parse(value);} catch (_) {}
     if (!hubUpdatePendingValid(pending)) throw hubUpdateFail('pending', '更新交接记录异常，请先手动检查当前 Hub。');
@@ -273,24 +269,24 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
     if (storage.getItem(HUB_UPDATE_PENDING_KEY) !== null) throw hubUpdateFail('storage', '更新交接记录未能清除，请重新确认保存状态。');
   }
   async function getRelease(target, signal, base) {
-    return hubUpdateDeadline(async stageSignal => {
-      const bytes = await hubUpdatePublicBytes(request, HUB_UPDATE_REPOSITORY_API + '/releases/' + target.releaseId,
-        {signal: stageSignal, limit: HUB_UPDATE_METADATA_LIMIT, registryBase:base});
-      if (registryBaseURL(getRegistryBaseURL()) !== base) throw hubUpdateFail('cancelled', '下载服务已切换，请重新检查更新。');
-      return validateHubUpdateRelease(hubUpdateParseJSON(bytes), target);
-    }, metadataTimeoutMs, signal);
+    const bytes = await hubUpdatePublicBytes(request, HUB_UPDATE_REPOSITORY_API + '/releases/' + target.releaseId,
+      {signal, registryBase:base});
+    signal.throwIfAborted();
+    if (registryBaseURL(getRegistryBaseURL()) !== base) throw hubUpdateFail('cancelled', '下载服务已切换，请重新检查更新。');
+    return validateHubUpdateRelease(hubUpdateParseJSON(bytes), target);
   }
-  async function download(asset, limit, timeout, signal, releaseId, base) {
-    return hubUpdateDeadline(async stageSignal => {
-      const bytes = await hubUpdatePublicBytes(request, asset.url, {signal: stageSignal, limit, size: asset.size, binary: true, relay: {base, releaseId, assetId: asset.id}});
-      if (registryBaseURL(getRegistryBaseURL()) !== base) throw hubUpdateFail('cancelled', '下载服务已切换，请重新检查更新。');
-      if (await hashHubUpdateBytes(bytes, crypto) !== asset.sha256) throw hubUpdateFail('hash', 'Release 附件 SHA-256 不匹配；拒绝更新。');
-      stageSignal.throwIfAborted();
-      return bytes;
-    }, timeout, signal);
+  async function download(asset, release, base, signal) {
+    const bytes = await hubUpdatePublicBytes(request, asset.url, {signal, size: asset.size, binary: true,
+      relay: {base, releaseId:release.releaseId, assetId: asset.id, packageSize:release.asset.size}});
+    signal.throwIfAborted();
+    if (registryBaseURL(getRegistryBaseURL()) !== base) throw hubUpdateFail('cancelled', '下载服务已切换，请重新检查更新。');
+    if (await hashHubUpdateBytes(bytes, crypto) !== asset.sha256) throw hubUpdateFail('hash', 'Release 附件 SHA-256 不匹配；拒绝更新。');
+    signal.throwIfAborted();
+    return bytes;
   }
   async function runUpdate(target, currentTask) {
     const signal = currentTask.controller.signal;
+    signal.throwIfAborted();
     if (!hubUpdateVersion(currentVersion) || !hubUpdateVersion(target?.version) || target.tag !== 'v' + target.version ||
         !hubUpdateId(target.releaseId) || compareSemVer(currentVersion, target.version) >= 0) throw hubUpdateFail('version', '请选择严格高于当前版本的三段式 Hub 版本。');
     if (readPending()) throw hubUpdateFail('pending', '上次更新仍待确认，请先重新确认保存状态。');
@@ -301,9 +297,9 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
     signal.throwIfAborted();
     const release = await getRelease(target, signal, registryBase);
     publish({status: 'downloading'});
-    const metadataBytes = await download(release.metadata, HUB_UPDATE_METADATA_LIMIT, metadataTimeoutMs, signal, release.releaseId, registryBase);
+    const metadataBytes = await download(release.metadata, release, registryBase, signal);
     const metadata = validateHubUpdateMetadata(hubUpdateParseJSON(metadataBytes), release);
-    const bytes = await download(release.asset, HUB_UPDATE_ASSET_LIMIT, assetTimeoutMs, signal, release.releaseId, registryBase);
+    const bytes = await download(release.asset, release, registryBase, signal);
     publish({status: 'verifying'});
     const script = await validateHubUpdatePackage(bytes, metadata, crypto);
     signal.throwIfAborted();
@@ -312,7 +308,7 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
     // Tavern's settings writer uses this same page session. Check it before
     // the Helper can reload with code that the host would reject on save.
     if (typeof readSavedScript !== 'function') throw hubUpdateFail('persistence', '宿主保存核验接口不可用，未写入更新。');
-    const saved = await hubUpdateDeadline(stageSignal => readSavedScript(snapshot.id, stageSignal), confirmationTimeoutMs, signal);
+    const saved = await readSavedScript(snapshot.id, signal);
     if (saved?.id !== snapshot.id || saved.content !== snapshot.content || saved.name !== snapshot.script.name) {
       throw hubUpdateFail('persistence', '当前 Hub 与酒馆已保存的脚本不一致。请核对并保存脚本后重试，未写入更新。');
     }
@@ -339,8 +335,6 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
       try {if (host.snapshot().content === snapshot.content) {clearPending(record); currentTask.committing = false;}} catch (_) {}
       throw error;
     }
-    if (!disposed) reloadTimer = setTimeout(() => publish({status: 'unconfirmed',
-      error: '脚本写入已提交，但未观察到新版启动。请保留恢复文件，在酒馆助手中检查脚本与保存状态。'}), confirmationTimeoutMs);
     return publish({status: 'awaiting-reload', error: ''});
   }
   function launch(action, initial) {
@@ -351,7 +345,7 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
     const cancelled = new Promise((_, reject) => {rejectCancelled = reject;});
     currentTask.cancel = () => {currentTask.controller.abort(); rejectCancelled(hubUpdateFail('cancelled', '更新已取消。'));};
     currentTask.promise = Promise.race([Promise.resolve().then(() => action(currentTask)), cancelled])
-      .catch(error => disposed ? {status: 'cancelled'} : publish({status: currentTask.committing ? 'unconfirmed' : 'failed',
+      .catch(error => disposed ? {status: 'cancelled'} : currentTask.controller.signal.aborted ? publish({status: 'cancelled', error: ''}) : publish({status: currentTask.committing ? 'unconfirmed' : 'failed',
         error: error?.hubSelfUpdateError || error?.code ? error.message : '更新失败；未确认安装成功，请保留恢复文件并重试。'}))
       .finally(() => {
         if (currentTask.record && !currentTask.committing) {try {clearPending(currentTask.record);} catch (_) {}}
@@ -369,7 +363,6 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
   }
   async function confirm(record, currentTask) {
     currentTask.committing = true;
-    if (now() - record.createdAt > 24 * 60 * 60 * 1000 || record.createdAt > now() + 60000) throw hubUpdateFail('handoff-expired', '更新交接记录已过期，请手动核对当前脚本和恢复文件。');
     const snapshot = host.snapshot();
     const actualHash = await hashHubUpdateBytes(new TextEncoder().encode(snapshot.content), crypto);
     currentTask.controller.signal.throwIfAborted();
@@ -391,25 +384,36 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
       host.install(snapshot, snapshot.content);
     }
     if (host.snapshot().script.name !== expectedName) throw hubUpdateFail('persistence', '宿主名称版本尚未同步，未确认更新成功。');
-    await hubUpdateDeadline(async signal => {
-      for (;;) {
-        signal.throwIfAborted();
+    const signal = currentTask.controller.signal;
+    let interval = confirmationIntervalMs;
+    for (;;) {
+      signal.throwIfAborted();
+      let wake, timer;
+      const changed = new Promise(resolve => {wake = resolve;});
+      // Subscribe before the read so a save arriving while the snapshot is in flight is retained.
+      const unsubscribe = watchHostSave?.(wake);
+      const stop = () => {unsubscribe?.(); clearTimeout(timer); wake();};
+      signal.addEventListener('abort', stop, {once:true});
+      try {
         const saved = await readSavedScript(record.id, signal);
-        const content = saved?.content;
-        if (saved?.id === record.id && saved?.name === expectedName && typeof content === 'string' && await hashHubUpdateBytes(new TextEncoder().encode(content), crypto) === record.contentSha256) {
-          signal.throwIfAborted();
-          const latest = host.snapshot();
-          if (latest.id !== record.id || latest.content !== snapshot.content || latest.script.name !== expectedName) throw hubUpdateFail('handoff-identity', '确认期间 Hub 脚本发生变化。');
-          return;
+        signal.throwIfAborted();
+        const latest = host.snapshot();
+        if (latest.id !== record.id || latest.content !== snapshot.content || latest.script.name !== expectedName)
+          throw hubUpdateFail('handoff-identity', '确认期间 Hub 脚本发生变化。');
+        if (JSON.stringify(readPending()) !== JSON.stringify(record))
+          throw hubUpdateFail('pending-changed', '更新交接记录发生变化，未确认本次更新完成。');
+        if (saved?.id === record.id && saved.name === expectedName && saved.content === snapshot.content) break;
+        if (!unsubscribe) {
+          timer = setTimeout(wake, interval);
+          interval = Math.min(interval * 2, 30000);
         }
-        await new Promise((resolve, reject) => {
-          const onAbort = () => {clearTimeout(timer); reject(hubUpdateFail('cancelled', '保存确认已取消。'));};
-          const timer = setTimeout(() => {signal.removeEventListener('abort', onAbort); resolve();}, confirmationIntervalMs);
-          signal.addEventListener('abort', onAbort, {once: true});
-        });
+        await changed;
+      } finally {
+        signal.removeEventListener('abort', stop);
+        if (!signal.aborted) stop();
       }
-    }, confirmationTimeoutMs, currentTask.controller.signal);
-    currentTask.controller.signal.throwIfAborted();
+    }
+    signal.throwIfAborted();
     clearPending(record, true);
     return publish({status: 'completed', error: '', targetVersion: record.version});
   }
@@ -423,8 +427,9 @@ export function createHubSelfUpdater({currentVersion, host, storage, backup, rea
     return launch(t => confirm(record, t), {status: 'confirming', targetVersion: record.version, error: ''});
   }
   return {
+    cancel() {if (task && !task.committing) task.cancel();},
     start, resume, getState: () => ({...state}), isBusy: () => hubUpdateBusyStates.has(state.status),
     subscribe(listener) {listeners.add(listener); try {listener({...state});} catch (_) {} return () => listeners.delete(listener);},
-    dispose() {if (disposed) return; disposed = true; clearTimeout(reloadTimer); listeners.clear(); task?.cancel();},
+    dispose() {if (disposed) return; disposed = true; listeners.clear(); task?.cancel();},
   };
 }

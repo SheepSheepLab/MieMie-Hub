@@ -4,12 +4,21 @@
 
 Hub 0.9.0 使用 Runtime API v2 + Package v1；Back Navigation 与 Unified Native Window 是可选 Runtime 能力，不增加 Package 必填字段。开启或关闭独立悬浮球不改变符合本规范的安装、更新和物理卸载资格。适配路径与两个独立 Gate 见 [Developer Guide](EXTENSION-DEVELOPER-GUIDE.md)；Runtime 生命周期见 [Extension API v2](EXTENSION-API.md)。满足包格式不等于已验证 Runtime 运行兼容性。
 
+### 2027.1.0 本地候选的校验范围
+
+在本地候选中，以下说明优先于下文旧基线中的字段长度、文件大小及固定等待时间。Package v1 格式不变。生产 Registry 的能力须独立核实。
+
+- `id` 须以小写字母或数字开头，其余字符可用小写字母、数字、点、下划线和连字符。继续保留 Hub 专用身份。名称、作者和已声明的入口标题仍须为有效非空文本，文字图标须为字符串。不再按字符数拒绝合法包。扩展中心投稿名称另有单独规则。
+- [包管理器](../src/extension-packages.js)与本地 Registry 按可信 Release 声明的实际长度和哈希核验完整文件。身份行完整解析。旧基线的 64 KiB 元数据、16 MiB 安装包边界不适用于这组实现。少字节、多字节、摘要不一致或目标身份不符都不能写入。
+- 合法下载、校验及持久化确认不按固定时长判定失败。可用中继时，[直连等待](../src/hub-update-check.js)达到探测间隔可并行发起受限中继请求。中继暂时不可用时，仍可由有效直连完成。保留用户取消、真实服务错误和来源校验。
+- 内存写入、宿主持久保存及运行注册分别确认。保存事件可唤醒核验，未确认时不重复安装。在线安装、更新和运行兼容依旧分别验收。
+
 ## 最小发布要求
 
 作者无需采用 MieMie 的源码目录结构。公开 GitHub Repository 的每个可安装 Release 提供：
 
 1. Tag `vMAJOR.MINOR.PATCH`，例如 `v1.2.3`；允许将 Release 标记为 Pre-release，但版本本身没有后缀。
-2. 一个 ASCII 文件名的酒馆助手单脚本 JSON，最大 16 MiB。
+2. 一个 ASCII 文件名的酒馆助手单脚本 JSON。Hub 2027.1.0 候选版直连按 Release 声明长度读取该文件。需要兼容 Registry Relay 时，JSON 应在 16 MiB 服务上限以内。
 3. `MieMie-Extension-update.json`，最大 64 KiB。
 4. GitHub Release Asset API 为以上两个文件提供 `sha256:<hex>` digest。缺失 digest 时拒绝安装。
 
@@ -38,6 +47,8 @@ Hub 0.9.0 使用 Runtime API v2 + Package v1；Back Navigation 与 Unified Nativ
 ```
 
 必填：schemaVersion、apiVersion、稳定 id、name、version、author、description、entry、repository、license。`entry` 说明作者入口，第一版实际执行的是发布 JSON 中已经构建的完整 `content`，不会从元数据动态 import。`hubApi` 可选，若提供则 min/max 必须为正的安全整数，min≤max，且包含所声明的 apiVersion。仓库和作者不必使用 MieMie 品牌视觉或 GPL；作者声明自身许可证。
+
+> 下段字符数及本页最小发布要求中的字节数仅适用于旧基线。当前候选见[本地候选的校验范围](#202710-本地候选的校验范围)。
 
 `id` 使用小写字母/数字开头、其余小写字母/数字/点/下划线/短横线，共 2～80 字符；名称最多 80 字符。`contributes.launcher` 若提供则标题为 1～60 字符，`launcher.icon` 仍是最多 16 字符的短文本/emoji，图片使用顶层 `icon`，与 Runtime 的标题和图标校验一致。
 
@@ -117,20 +128,23 @@ ec6266a8cb4038dadf20c357ef1acb9b7d8239036467c8d13e6ec98ed3a000f4
 
 Hub 浏览器客户端公开读取不要求用户提供 GitHub Token，不发送聊天、设置、API Key、宿主 Cookie 或 Authorization。Registry 服务端的 GitHub App 认证独立配置，凭据不进入 Hub。teardown 取消请求，重复写操作拒绝并行；流式读取始终限制实际字节数。
 
-当前默认下载时限如下（对应 [正式实现](../src/extension-packages.js) 的 Package Manager 默认参数）：
+> 下表、其后关于响应超时、Relay 文件上限及保存超时的说明记录早期候选。当前本地候选以页首补充为准。
+
+2027.1.0 候选的默认下载等待见 [Package Manager 实现](../src/extension-packages.js)。
 
 | 阶段 | 默认时限与边界 |
 | --- | --- |
-| GitHub 查询／机器元数据 | 15 秒；机器元数据读取不使用下面脚本附件的 10 分钟预算 |
-| Direct GitHub binary attempt | 独立 5 秒，包含直连响应正文读取；收到字节也不延长该时限 |
+| GitHub 查询／机器元数据 | 15 秒的阶段等待。机器元数据的直连尝试保留 5 秒时限 |
+| 脚本附件直连等待 | 连续 5 秒没有收到有效正文时取消直连。实际收到有效字节会重新计时 |
 | 脚本附件 Relay response wait | 等待中转响应最多 60 秒；进入正文读取后改用无进展计时 |
 | Relay body no-progress | 连续 30 秒未收到新字节则取消；只有实际收到字节才重置 |
-| Attachment total upper bound | 单个脚本附件下载及 digest 校验合计最多 10 分钟；进度不会延长此上限，不是整个安装流程的无限预算 |
-| Asset digest validation | 附件 digest 计算另限 15 秒，同时受所在操作的外层时限约束 |
+| 附件 digest 验证 | 独立等待 15 秒，响应用户取消 |
 
 浏览器使用正常 CORS，从 GitHub API 读取作者 Release 附件，并仅接受官方 GitHub/CDN 重定向。具备有效附件上下文时，直连网络／CORS 失败、直连时限到期（包括正文停滞），或官方 GitHub 附件地址返回 HTTP 403／429，可以切换到已配置的受限 Registry Relay。其他 HTTP 错误、重定向、大小、digest 或其他校验错误会中止下载；取消操作也会中止下载。
 
 Relay 只接收 `repository`、`releaseId`、`assetId`，由服务端验证公开仓库、Release、Manifest 及对应附件，不接受任意 URL，不是通用代理。Hub 仍独立核对 Release identity、Asset identity、GitHub digest、原始附件 SHA-256、`contentSha256`、`productId`、`scriptId` 和 repository identity，并在写入前重新读取 Release。Relay 不可用、超时或任一校验失败时拒绝写入，不使用公共代理、`no-cors` 或未校验安装。自动测试不能替代真实酒馆网络测试。
+
+在 Hub 2027.1.0 候选版中，浏览器能够从作者 GitHub 直连时，安装包按受信 Release 和机器元数据一致声明的字节数读取，实际少一个或多一个字节都拒绝。Registry Relay 仍按现有服务合同只转发 16 MiB 以内的安装包。机器元数据继续适用 64 KiB 的格式限制。
 
 Hash 只验证完整性和一致性，不证明作者身份、代码善意或安全。安装脚本拥有酒馆助手赋予的宿主能力；MVP 不提供代码沙盒。Catalog 上架、可安装状态及 Discord 投稿身份都不是官方审核安全或原作者认证。作者主动下架仅影响发现和新安装，不删除用户本地代码；已安装用户仍可从其原作者 GitHub 检查更新。
 

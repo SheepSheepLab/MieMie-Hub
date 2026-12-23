@@ -4,7 +4,7 @@ export function createRegistryDeveloperSettings({host, body, registry}) {
   const details = doc.createElement('details'); details.dataset.hubDeveloperSettings = '';
   const summary = doc.createElement('summary'); summary.textContent = '高级 / 开发者选项';
   const label = doc.createElement('label'); label.textContent = '自定义 Registry 服务地址';
-  const input = doc.createElement('input'); input.type = 'url'; input.maxLength = 2048;
+  const input = doc.createElement('input'); input.type = 'url';
   input.setAttribute('aria-label', 'Registry 服务地址'); input.value = registry.getBase();
   input.placeholder = registry.getDefaultBase?.() || 'http://127.0.0.1:8787';
   const note = doc.createElement('p'); note.className = 'mm-hub-note';

@@ -150,8 +150,10 @@ test('N cancelled native animation cannot apply delayed DOM or focus completion'
  await f.enable();await f.native();await f.hub();const html=f.panel().outerHTML,focus=f.doc.activeElement;assert.equal(cancelled,1);
  finish();await late;assert.equal(f.panel().outerHTML,html);assert.equal(f.doc.activeElement,focus);assert.equal(f.counts.factory,1);
 });
-test('open timeout revokes the request so its delayed completion cannot show a panel',async t=>{
+test('real surface cancellation revokes a slow open so its delayed completion cannot show a panel',async t=>{
  let finish,old;const gate=new Promise(r=>finish=r);const f=fixture(t,{timeoutMs:30,beforeHubOpen(_n,l){old=l;return gate;}});
- await f.enable();const result=await f.hub();assert.equal(result.ok,false);assert.equal(old.signal.aborted,true);assert.equal(old.isCurrent(),false);
+ await f.enable();const opening=f.hub();await tick();assert.ok(old.isCurrent());
+ f.controller.cancelSurface(f.id,old);
+ const result=await opening;assert.equal(result.ok,false);assert.equal(old.signal.aborted,true);assert.equal(old.isCurrent(),false);
  finish();await tick();assert.equal(f.panel().hidden,true);assert.equal(f.runtime.get(f.id).enabled,true);assert.equal(f.counts.factory,1);
 });

@@ -1,0 +1,6 @@
+{
+  "theme": "timeline",
+  "englishName": "MieMie Timeline Switcher",
+  "thanks": "感谢每一位编写时间线、参与测试、反馈问题和提出建议的朋友。",
+  "notice": "## 代码来源与许可\n\n命名说明的展开与收起动效改编自咩咩预设管理的 [dialog-motion.ts](https://github.com/SheepSheepLab/MieMie-Preset-Manager/blob/8ac841bd0e989fb4a19613984f7f60a29b529552/dialog-motion.ts#L1)。\n\nCopyright (C) 2026 louisSSR\n\nGPL-3.0-or-later"
+}

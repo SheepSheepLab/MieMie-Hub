@@ -3,6 +3,8 @@
     "directory": "extensions/timeline",
     "factory": "createTimelineExtension",
     "classification": "official",
+    "versionSource": "hub",
+    "about": "about.json",
     "resources": {
       "icon": "icon.png",
       "styles": "style.css"

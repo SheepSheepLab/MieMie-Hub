@@ -52,7 +52,10 @@ async function fixture(t, releaseFetch = async () => ({ok: true, json: async () 
     return remove.call(this, type, fn, options);
   };
   let frame, installSignal;
-  if(pendingInstall)host.localStorage.setItem('miemie_registry_url_v1','https://registry.example');
+  if(pendingInstall){
+    host.localStorage.setItem('miemie_registry_url_v1','https://registry.example');
+    Object.defineProperty(doc,'hidden',{value:false});
+  }
   function unmount() {
     if (!frame) return;
     frame.contentWindow.dispatchEvent(new frame.contentWindow.Event('pagehide'));
@@ -129,25 +132,458 @@ test('settings uses the actual package and built Core version, with an honest in
   assert.equal(artifact.name, '咩咩Hub ' + pkg.version);
   assert.equal(f.query('[data-hub-update-status]').dataset.hubUpdateStatus, 'unchecked');
   assert.equal(f.query('[data-hub-update-status]').textContent, '尚未检查');
+  assert.equal(f.doc.querySelectorAll('.mm-notice-root').length,1);
+  assert.equal(f.doc.querySelectorAll('[data-mm-notification-styles]').length,1);
   assert.equal(f.query('[data-hub-latest-version]').parentElement.hidden, true);
   assert.equal(f.releaseRequests.length, 0);
 });
 
-test('settings previews and saves dock size and Dive mode with independent controls',async t=>{
+const settingsBack='[data-hub-panel="settings"] .mm-return';
+const sidebarSwitch='[data-hub-orb-sidebar]';
+const diveSwitch='[data-hub-orb-tucked]';
+const orbAppearance=f=>JSON.parse(f.host.localStorage.getItem('miemie_hub_orb_v1'));
+
+test('settings applies size on its original schedule and saves Dive on explicit Back',async t=>{
   const f=await fixture(t);await f.launch('settings');
-  const size=f.query('[data-hub-orb-size]'),mode=f.query('[data-hub-orb-tucked]'),preview=f.query('.mm-dock-preview');
-  assert.equal(size.value,'100');assert.equal(size.min,'50');assert.equal(size.max,'150');
+  const size=f.query('[data-hub-orb-size]'),mode=f.query(diveSwitch),preview=f.query('.mm-dock-preview');
+  assert.equal(size.value,'100');assert.equal(size.min,'75');assert.equal(size.max,'125');
+  assert.equal(size.style.getPropertyValue('--mm-dock-range'),'50%');
+  assert.equal(f.query('.mm-dock-size-stops').textContent,'75%100%125%');
   assert.equal(mode.getAttribute('role'),'switch');assert.equal(mode.checked,false);
-  size.value='50';size.dispatchEvent(new f.host.Event('input',{bubbles:true}));
-  assert.equal(size.getAttribute('aria-valuetext'),'50%');assert.equal(f.host.localStorage.getItem('miemie_hub_orb_v1'),null);
-  size.dispatchEvent(new f.host.Event('change',{bubbles:true}));mode.click();
-  assert.deepEqual(JSON.parse(f.host.localStorage.getItem('miemie_hub_orb_v1')),{size:50,tucked:true});
+  size.value='75';size.dispatchEvent(new f.host.Event('input',{bubbles:true}));
+  assert.equal(size.getAttribute('aria-valuetext'),'75%');assert.equal(orbAppearance(f),null);
+  mode.click();
+  size.dispatchEvent(new f.host.Event('change',{bubbles:true}));
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:75,tucked:false});
+  assert.equal(f.query('.ts-orb').hasAttribute('data-dock-tucked'),false);
   assert.equal(preview.hasAttribute('data-tucked'),true);
+  await f.click(settingsBack);
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:75,tucked:true});
   const hub=f.host.__MieMieHub;f.unmount();await hub.whenDisposed;await f.mount();await f.launch('settings');
-  assert.equal(f.query('[data-hub-orb-size]').value,'50');assert.equal(f.query('[data-hub-orb-tucked]').checked,true);
+  assert.equal(f.query('[data-hub-orb-size]').value,'75');assert.equal(f.query(diveSwitch).checked,true);
 });
 
-for (const [version, state, label] of [[pkg.version, 'current', '✓ 已是最新版'], ['9.0.0', 'available', '● 发现新版本'], ['0.2.0', 'ahead', '当前版本高于已发布版本']]) {
+test('exclusive modes preview in place and Escape, no-op Back and reload discard the draft',async t=>{
+  const f=await fixture(t);await f.launch('settings');
+  const panel=f.query('[data-hub-panel="settings"]'),body=panel.querySelector('.mm-hub-body');
+  const preview=panel.querySelector('.mm-dock-preview');
+  const sidebar=f.query(sidebarSwitch),dive=f.query(diveSwitch);
+  body.scrollTop=23;sidebar.focus();
+  await f.click(sidebarSwitch);
+  assert.equal(panel.hidden,false);
+  assert.equal(f.doc.activeElement,sidebar);
+  assert.equal(body.scrollTop,23);
+  assert.equal(preview.dataset.mode,'sidebar');
+  assert.equal(f.query('#mm-hub-sidebar-dock').hidden,true);
+  assert.equal(orbAppearance(f),null);
+  await f.click(diveSwitch);
+  assert.equal(sidebar.checked,false);assert.equal(dive.checked,true);
+  escape(f);await settle();
+  assert.equal(orbAppearance(f),null);
+  assert.equal(f.doc.activeElement,f.query('[data-hub-app="settings"]'));
+  await f.click('[data-hub-app="settings"]');
+  assert.equal(dive.checked,false);assert.equal(sidebar.checked,false);
+  await f.click(sidebarSwitch);await f.click(sidebarSwitch);await f.click(settingsBack);
+  assert.equal(orbAppearance(f),null);
+  assert.equal(f.doc.activeElement,f.query('[data-hub-app="settings"]'));
+  await f.click('[data-hub-app="settings"]');await f.click(sidebarSwitch);
+  const hub=f.host.__MieMieHub;f.unmount();await hub.whenDisposed;await f.mount();await f.launch('settings');
+  assert.equal(f.query(sidebarSwitch).checked,false);assert.equal(f.query(diveSwitch).checked,false);
+});
+
+test('sidebar Back commits the chosen mode and restores its closed entrance on reload',async t=>{
+  const f=await fixture(t);await f.launch('settings');
+  await f.click(diveSwitch);
+  await f.click(sidebarSwitch);
+  assert.deepEqual(orbAppearance(f),null);
+  await f.click(settingsBack);
+  const handle=()=>f.query('[data-hub-sidebar-handle]');
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:100,tucked:false,sidebar:true});
+  assert.equal(f.query(diveSwitch).checked,false);
+  assert.equal(f.query('.ts-orb').hidden,true);
+  assert.equal(f.query('#mm-hub-sidebar').hidden,true);
+  assert.equal(f.doc.activeElement,handle());
+  const hub=f.host.__MieMieHub;f.unmount();await hub.whenDisposed;await f.mount();
+  assert.equal(handle().closest('[hidden]'),null);
+  assert.equal(f.query('#mm-hub-sidebar').hidden,true);
+  await f.click('[data-hub-sidebar-handle]');await f.click('#mm-hub-sidebar [data-hub-app="settings"]');
+  await f.click(diveSwitch);
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:100,tucked:false,sidebar:true});
+  await f.click(settingsBack);
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:100,tucked:true});
+  assert.equal(f.query('.ts-orb').hidden,false);
+  assert.equal(f.query('#mm-hub-sidebar-dock').hidden,true);
+});
+
+test('undoing a mode trial restores the previous candidate once, in both directions',async t=>{
+  const f=await fixture(t);await f.launch('settings');
+  const mode=()=>f.query('.mm-dock-preview').dataset.mode;
+  await f.click(diveSwitch);await f.click(settingsBack);
+  await f.launch('settings');
+  await f.click(sidebarSwitch);assert.equal(mode(),'sidebar');
+  await f.click(sidebarSwitch);assert.equal(mode(),'dive');
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:100,tucked:true});
+  await f.click(diveSwitch);assert.equal(mode(),'hive');
+  await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  await f.click('#mm-hub-sidebar [data-hub-app="settings"]');
+  await f.click(diveSwitch);assert.equal(mode(),'dive');
+  await f.click(diveSwitch);assert.equal(mode(),'sidebar');
+  assert.deepEqual(orbAppearance(f),{sizeBase:51.2,size:100,tucked:false,sidebar:true});
+  await f.click(sidebarSwitch);assert.equal(mode(),'hive');
+});
+
+test('the closed sidebar marker follows the available viewport independently of the saved orb position',async t=>{
+  const f=await fixture(t), key='meeme_timeline_dock_v1';
+  f.host.localStorage.setItem('miemie_hub_orb_v1',JSON.stringify({size:100,sidebar:true}));
+  const boot=async ratio=>{
+    f.host.localStorage.setItem(key,JSON.stringify({side:'left',ratio}));
+    const hub=f.host.__MieMieHub;f.unmount();await hub.whenDisposed;await f.mount();
+    const handle=f.query('[data-hub-sidebar-handle]');
+    return {marker:[handle.style.top,handle.style.height],orb:f.query('.ts-orb').style.top};
+  };
+  const above=await boot(.12), below=await boot(.88);
+  assert.notEqual(below.orb,above.orb);
+  assert.deepEqual(above.marker,['336px','96px']);
+  assert.deepEqual(below.marker,above.marker);
+  const v=f.host.visualViewport;
+  Object.assign(v,{width:320,height:36});
+  v.dispatchEvent(new f.host.Event('resize'));
+  const handle=f.query('[data-hub-sidebar-handle]');
+  assert.deepEqual([handle.style.top,handle.style.height],['0px','36px']);
+  assert.deepEqual(JSON.parse(f.host.localStorage.getItem(key)),{side:'left',ratio:.88});
+});
+
+test('the sidebar handle, mark and fitted apps share the viewport center regardless of composer height',async t=>{
+  const f=await fixture(t), v=f.host.visualViewport;
+  const header=f.doc.createElement('div'), composer=f.doc.createElement('div');
+  header.id='top-bar';composer.id='form_sheld';f.doc.body.append(header,composer);
+  let inputHeight=40, reads=0;
+  header.getBoundingClientRect=()=>({top:0,height:42,bottom:42});
+  composer.getBoundingClientRect=()=>{
+    reads++;
+    return {top:v.offsetTop+v.height-inputHeight,height:inputHeight,bottom:v.offsetTop+v.height};
+  };
+  const hub=f.host.__MieMieHub;f.unmount();await hub.whenDisposed;
+  f.host.localStorage.setItem('miemie_hub_orb_v1',JSON.stringify({size:100,sidebar:true}));
+  await f.mount();
+  const dock=f.query('#mm-hub-sidebar-dock'),handle=f.query('[data-hub-sidebar-handle]');
+  const rail=f.query('#mm-hub-sidebar'),scroll=f.query('.mm-sidebar-scroll'),apps=f.query('.mm-sidebar-apps');
+  const y=node=>parseFloat(node.style.top),h=node=>parseFloat(node.style.height);
+  f.query('#miemie-hub-shell').getBoundingClientRect=()=>({left:-4,top:-9});
+  scroll.getBoundingClientRect=()=>({top:y(dock)-9+y(rail),height:h(rail)});
+  apps.getBoundingClientRect=()=>({height:190});
+  for(const [width,height,offsetTop] of [[1346,760,0],[390,755,19],[812,336,12]]){
+    Object.assign(v,{width,height,offsetTop});
+    for(inputHeight of [40,290,498,40]){
+      v.dispatchEvent(new f.host.Event('resize'));
+      const center=offsetTop+height/2;
+      assert.equal(y(dock)-9+h(dock)/2,center);
+      assert.equal(y(dock)-9+y(handle)+h(handle)/2,center);
+      assert.ok(Math.abs(scroll.getBoundingClientRect().top+parseFloat(apps.style.marginBlockStart)+95-center)<=.5);
+    }
+    await f.click('[data-hub-sidebar-handle]');
+  }
+  assert.equal(reads,0,'typing does not trigger composer measurements');
+});
+
+test('hovering the native composer at the right edge does not open the sidebar',async t=>{
+  const f=await fixture(t);
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  const form=f.doc.createElement('form');form.id='send_form';
+  const input=f.doc.createElement('textarea');form.append(input);f.doc.body.append(form);
+  const handle=f.query('[data-hub-sidebar-handle]');
+  const move=target=>{
+    const e=new f.host.MouseEvent('pointermove',{bubbles:true,clientX:1022,clientY:725});
+    Object.defineProperty(e,'pointerType',{value:'mouse'});target.dispatchEvent(e);
+  };
+  move(f.doc.body);move(input);
+  await new Promise(resolve=>setTimeout(resolve,180));
+  assert.equal(handle.getAttribute('aria-expanded'),'false');
+  move(f.doc.body);
+  await new Promise(resolve=>setTimeout(resolve,180));
+  assert.equal(handle.getAttribute('aria-expanded'),'true');
+});
+
+test('the sidebar mark travels with the rail while the handle stays available in place',async t=>{
+  const f=await fixture(t);
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  const handle=f.query('[data-hub-sidebar-handle]'), rail=f.query('#mm-hub-sidebar');
+  const mark=f.query('.mm-sidebar-mark');
+  assert.ok(mark,'the sidebar has a presentation-only travelling mark');
+  const travel=mark.parentElement;
+  assert.equal(rail.parentElement,travel);
+  assert.equal(handle.parentElement,travel.parentElement);
+  assert.equal(mark.getAttribute('aria-hidden'),'true');
+  const handleBox=[handle.style.top,handle.style.height];
+  const motion=animationProbe(f,true);
+
+  handle.click();await settle();
+  const open=motion.calls.find(call=>call.el===travel), fade=motion.calls.find(call=>call.el===mark);
+  assert.deepEqual(Array.from(fade.frames,keyframe=>keyframe.opacity),[.72,0]);
+  assert.equal(fade.options.duration,open.options.duration);
+  assert.equal(fade.options.easing,open.options.easing);
+  assert.equal(handle.getAttribute('aria-expanded'),'true');
+  assert.deepEqual([handle.style.top,handle.style.height],handleBox);
+  await motion.finish();
+
+  handle.click();await settle();
+  const close=motion.calls.findLast(call=>call.el===travel), returnMark=motion.calls.findLast(call=>call.el===mark);
+  assert.deepEqual(close.frames.map(keyframe=>keyframe.transform),open.frames.map(keyframe=>keyframe.transform).reverse());
+  assert.deepEqual(Array.from(returnMark.frames,keyframe=>keyframe.opacity),[0,.72]);
+  assert.equal(returnMark.options.duration,close.options.duration);
+  assert.equal(handle.getAttribute('aria-expanded'),'false');
+  assert.deepEqual([handle.style.top,handle.style.height],handleBox);
+  await motion.finish();
+  assert.equal(rail.hidden,true);
+});
+
+test('watch system symbols are shared while authored glyphs and images keep priority',async t=>{
+  const f=await fixture(t);
+  const glyph='♫', art='https://example.com/author-icon.png';
+  for(const [id,icon,image] of [['test.watch.fallback'],['test.watch.glyph',glyph],['test.watch.art',glyph,art]]){
+    const manifest={id,name:id,version:'1.0.0',schemaVersion:1,apiVersion:2,contributes:{launcher:{title:id,...(icon?{icon}:{})}}};
+    await f.host.__MieMieHub.extensions.provide(manifest,api=>({
+      activate(){if(image){const panel=f.doc.createElement('section');f.doc.body.append(panel);api.attachPanel(panel,{icon:image});}},open(){},
+    })).ready;
+  }
+  const item=(id,side=false)=>f.query((side?'#mm-hub-sidebar':'#meeme-combined-menu')+' [data-hub-app="'+id+'"]');
+  const sources=['settings','extension-center','test.watch.fallback'].map(id=>item(id).querySelector('img')?.src);
+  assert.equal(new Set(sources).size,3);assert.ok(sources.every(src=>src.startsWith('data:image/svg+xml;base64,')));
+  assert.equal(item('test.watch.glyph').querySelector('span').textContent,glyph);
+  const asset=item('test.watch.art').querySelector('img');assert.equal(asset.src,art);
+  asset.dispatchEvent(new f.host.Event('error'));
+  assert.equal(item('test.watch.art').querySelector('span').textContent,glyph);
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);await f.click('[data-hub-sidebar-handle]');
+  assert.deepEqual(['settings','extension-center','test.watch.fallback'].map(id=>item(id,true).querySelector('img')?.src),sources);
+});
+
+test('right sidebar opens the normal narrow Surface bounds and covers the selected source until return',async t=>{
+  const f=await fixture(t),probe=createBackFixture(f.doc,{layers:0});
+  await f.host.__MieMieHub.extensions.provide(probe.manifest,probe.factory).ready;
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  f.host.visualViewport.width=320;f.host.visualViewport.dispatchEvent(new f.host.Event('resize'));
+  await f.click('[data-hub-sidebar-handle]');
+  const rail=f.query('#mm-hub-sidebar'),origin=rail.querySelector('[data-hub-app="'+probe.manifest.id+'"]');
+  origin.getBoundingClientRect=()=>({left:250,top:255,width:64,height:64,right:314,bottom:319});
+  origin.click();await settle();
+  assert.deepEqual([probe.panel.style.left,probe.panel.style.width],['12px','296px']);
+  assert.ok(f.query('#miemie-hub-shell').hasAttribute('data-sidebar-cover'));
+  assert.equal(rail.querySelector('[data-sidebar-selected]'),origin);assert.equal(rail.inert,true);
+  assert.equal(origin.style.visibility,'');assert.equal(rail.hidden,false);
+  assert.equal(f.query('[data-hub-sidebar-close]'),null);
+  escape(f);await settle();assert.equal(rail.querySelector('[data-sidebar-selected]'),null);
+  assert.equal(f.query('#miemie-hub-shell').hasAttribute('data-sidebar-cover'),false);
+  assert.equal(f.doc.activeElement,origin);
+});
+
+test('right sidebar follows the existing floating-ball size setting and keeps the same source after a change',async t=>{
+  const f=await fixture(t);
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  const dock=f.query('#mm-hub-sidebar-dock'),orb=f.query('.ts-orb');
+  const origin=f.query('#mm-hub-sidebar [data-hub-app="settings"]');
+  const discSize=()=>dock.style.getPropertyValue('--mm-sidebar-disc-size');
+  assert.equal(discSize(),'51.2px');
+  for(const [value,pixels] of [[75,'38.4px'],[100,'51.2px'],[125,'64px']]){
+    await f.click('#mm-hub-sidebar [data-hub-app="settings"]');
+    const size=f.query('[data-hub-orb-size]');
+    size.value=String(value);size.dispatchEvent(new f.host.Event('input',{bubbles:true}));
+    size.dispatchEvent(new f.host.Event('change',{bubbles:true}));
+    assert.equal(size.style.getPropertyValue('--mm-dock-range'),(value-75)*2+'%');
+    assert.equal(discSize(),pixels);
+    assert.equal(discSize(),orb.style.width);
+    await f.click(settingsBack);
+    assert.equal(f.doc.activeElement,origin);
+    assert.equal(orbAppearance(f).size,value);
+  }
+});
+
+test('Extension Center keeps its honeycomb width and uses the shared cap from a sidebar origin',async t=>{
+  const f=await fixture(t);
+  const viewport=f.host.visualViewport;
+  viewport.width=1280;
+  viewport.dispatchEvent(new f.host.Event('resize'));
+  const panel=f.query('[data-hub-panel="extension-center"]');
+  const frame=()=>[panel.style.left,panel.style.width,panel.style.height];
+  await f.launch('extension-center');
+  assert.deepEqual(frame(),['180px','920px','736px']);
+  await f.click('[data-hub-panel="extension-center"] .mm-return');
+
+  await f.launch('settings');
+  await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  const selector='#mm-hub-sidebar [data-hub-app="extension-center"]';
+  const origin=f.query(selector);
+  origin.getBoundingClientRect=()=>viewport.width===320
+    ? {left:250,top:255,width:64,height:64,right:314,bottom:319}
+    : {left:1202,top:255,width:64,height:64,right:1266,bottom:319};
+  await f.click(selector);
+  assert.deepEqual(frame(),['590px','600px','736px']);
+
+  viewport.width=320;
+  viewport.dispatchEvent(new f.host.Event('resize'));
+  assert.deepEqual(frame(),['12px','296px','736px']);
+  await f.click('[data-hub-panel="extension-center"] .mm-return');
+  assert.equal(f.doc.activeElement,origin);
+});
+
+test('Extension Center uses the sidebar-mode cap when a failed app launch opens it without an origin',async t=>{
+  const f=await fixture(t);
+  f.host.visualViewport.width=1280;
+  f.host.visualViewport.dispatchEvent(new f.host.Event('resize'));
+  const id='test.sidebar-width.failed';
+  const registration=f.host.__MieMieHub.extensions.provide({
+    schemaVersion:1,apiVersion:2,id,name:'Failed launch fixture',version:'1.0.0',
+    contributes:{launcher:{title:'Failed launch fixture'}},
+  },()=>({open(){throw Error('Fixture could not open');}}));
+  await registration.ready;
+  await f.launch('settings');
+  await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  await f.click('#mm-hub-sidebar [data-hub-app="'+id+'"]');
+
+  const panel=f.query('[data-hub-panel="extension-center"]');
+  assert.equal(panel.hidden,false);
+  assert.equal(f.query('#miemie-hub-shell').hasAttribute('data-surface-origin'),false);
+  assert.deepEqual([panel.style.left,panel.style.width,panel.style.height],['340px','600px','736px']);
+});
+
+test('right sidebar placements compensate a displaced fixed origin without changing the host scroll',async t=>{
+  const f=await fixture(t),probe=createBackFixture(f.doc,{layers:0});
+  await f.host.__MieMieHub.extensions.provide(probe.manifest,probe.factory).ready;
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  f.host.visualViewport.width=320;f.host.visualViewport.dispatchEvent(new f.host.Event('resize'));
+  const shell=f.query('#miemie-hub-shell'), dock=f.query('#mm-hub-sidebar-dock');
+  shell.getBoundingClientRect=()=>({left:-9,top:0});
+  f.host.dispatchEvent(new f.host.Event('scroll'));
+  assert.equal(dock.style.getPropertyValue('--mm-sidebar-width'),'72px');
+  assert.equal(parseFloat(dock.style.left)+shell.getBoundingClientRect().left+72,320);
+  await f.click('[data-hub-sidebar-handle]');
+  const origin=f.query('#mm-hub-sidebar [data-hub-app="'+probe.manifest.id+'"]');
+  origin.getBoundingClientRect=()=>({left:250,top:255,width:64,height:64,right:314,bottom:319});
+  origin.click();await settle();
+  assert.deepEqual([probe.panel.style.left,probe.panel.style.width],['21px','296px']);
+  assert.equal(shell.getBoundingClientRect().left,-9);
+  escape(f);await settle();assert.equal(f.doc.activeElement,origin);
+});
+
+test('right sidebar shares the API2 catalog and returns from draft layers to the actual sidebar opener',async t=>{
+  const f=await fixture(t), probe=createBackFixture(f.doc,{layers:1});
+  await f.host.__MieMieHub.extensions.provide(probe.manifest,probe.factory).ready;
+  const appIds=selector=>[...f.doc.querySelectorAll(selector+' [data-hub-app]')].map(button=>button.dataset.hubApp);
+  const catalog=appIds('#meeme-combined-menu');
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  assert.deepEqual(appIds('#mm-hub-sidebar'),catalog);
+  assert.equal(f.query('#miemie-hub-shell').hasAttribute('data-hub-foreground'),false);
+  assert.equal(f.query('.mm-notice-root').hasAttribute('inert'),false);
+  const selector='#mm-hub-sidebar [data-hub-app="'+probe.manifest.id+'"]';
+  const origin=f.query(selector);origin.focus();await f.click(selector);
+  assert.equal(f.query('#meeme-combined-menu').hidden,true);
+  assert.equal(f.doc.activeElement,probe.panel);
+  assert.equal(f.query('#miemie-hub-shell').dataset.hubForeground,'true');
+  escape(f,{target:probe.panel});await settle();
+  assert.equal(probe.remaining,0);assert.equal(probe.panel.hidden,false);
+  escape(f,{target:probe.panel});await settle();
+  assert.equal(probe.panel.hidden,true);assert.equal(f.doc.activeElement,origin);
+  await f.click('[data-hub-sidebar-handle]');
+  assert.equal(f.query('#mm-hub-sidebar').hidden,true);
+  assert.equal(f.doc.activeElement,f.query('[data-hub-sidebar-handle]'));
+});
+
+test('sidebar discs begin returning while the Surface is still closing and only then regain input',async t=>{
+  const f=await fixture(t);
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  const rail=f.query('#mm-hub-sidebar'), source=rail.querySelector('[data-hub-app="settings"]');
+  const other=rail.querySelector('[data-hub-app="extension-center"]');
+  const panel=f.query('[data-hub-panel="settings"]');
+  const origin={left:960,top:256,width:44,height:44,right:1004,bottom:300};
+  source.getBoundingClientRect=()=>origin;
+  source.click();await settle();
+  assert.equal(f.host.getComputedStyle(other).opacity,'0.34');
+  assert.equal(rail.querySelector('[data-sidebar-selected]'),source);
+  const flight=animationProbe(f,true);
+  await f.click(settingsBack);
+  assert.equal(panel.dataset.surfaceState,'closing');
+  assert.equal(panel.hidden,false);
+  assert.equal(rail.inert,true);
+  assert.equal(rail.querySelector('[data-sidebar-selected]'),source);
+  assert.equal(f.host.getComputedStyle(other).opacity,'1');
+  assert.equal(f.host.getComputedStyle(other).pointerEvents,'none');
+  assert.notEqual(f.doc.activeElement,source);
+  await flight.finish();
+  assert.equal(panel.hidden,true);
+  assert.equal(rail.inert,false);
+  assert.equal(rail.querySelector('[data-sidebar-selected]'),null);
+  assert.equal(f.doc.activeElement,source);
+});
+
+test('right sidebar drops a revoked in-flight opener without taking focus from the latest control',async t=>{
+  const f=await fixture(t), app=await surfaceProbe(f,'test.sidebar.revoke');
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);await f.click('[data-hub-sidebar-handle]');
+  const motion=animationProbe(f,true), origin=f.query('#mm-hub-sidebar [data-hub-app="test.sidebar.revoke"]');
+  origin.focus();origin.click();origin.click();await settle();
+  assert.equal(app.opens,1);assert.equal(app.panel.dataset.surfaceState,'opening');
+  const outside=f.doc.createElement('input');f.doc.body.append(outside);outside.focus();
+  await f.host.__MieMieHub.extensions.disable('test.sidebar.revoke');await motion.finish();
+  assert.equal(app.panel.isConnected,false);
+  assert.equal(origin.isConnected,false);
+  assert.equal(f.query('#mm-hub-sidebar').hidden,true);
+  assert.equal(f.query('[data-hub-sidebar-handle]').getAttribute('aria-expanded'),'false');
+  assert.equal(f.doc.activeElement,outside);
+});
+
+test('right sidebar dismiss restores the handle when a touch browser does not focus buttons',async t=>{
+  const f=await fixture(t);await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');
+  f.doc.activeElement.blur();assert.equal(f.doc.activeElement,f.doc.body);
+  await f.click('[data-hub-sidebar-handle]');
+  assert.equal(f.query('#mm-hub-sidebar').hidden,true);
+  assert.equal(f.doc.activeElement,f.query('[data-hub-sidebar-handle]'));
+});
+
+test('right sidebar hover dismisses after a prior explicit close leaves focus on the handle',async t=>{
+  const f=await fixture(t);await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);
+  await f.click('[data-hub-sidebar-handle]');await f.click('[data-hub-sidebar-handle]');
+  const handle=f.query('[data-hub-sidebar-handle]');
+  assert.equal(f.doc.activeElement,handle);
+  function hover(x,y){
+    const event=new f.host.MouseEvent('pointermove',{bubbles:true,clientX:x,clientY:y});Object.defineProperty(event,'pointerType',{value:'mouse'});
+    f.doc.body.dispatchEvent(event);
+  }
+  hover(1021,90);
+  await new Promise(resolve=>setTimeout(resolve,225));
+  assert.equal(handle.getAttribute('aria-expanded'),'true');
+  hover(400,90);
+  await new Promise(resolve=>setTimeout(resolve,365));
+  assert.equal(handle.getAttribute('aria-expanded'),'false');
+  assert.equal(f.doc.activeElement,handle);
+});
+
+test('right sidebar repeated pointer at the replaced origin preserves the open Surface focus',async t=>{
+  const f=await fixture(t), probe=createBackFixture(f.doc,{layers:0});
+  f.host.matchMedia=()=>({matches:true});
+  await f.host.__MieMieHub.extensions.provide(probe.manifest,probe.factory).ready;
+  await f.launch('settings');await f.click(sidebarSwitch);await f.click(settingsBack);await f.click('[data-hub-sidebar-handle]');
+  const origin=f.query('#mm-hub-sidebar [data-hub-app="'+probe.manifest.id+'"]');
+  origin.getBoundingClientRect=()=>({left:960,top:280,width:44,height:44});
+  origin.click();await settle();assert.equal(f.doc.activeElement,probe.panel);
+  const shell=f.query('#miemie-hub-shell');
+  function pointer(target,x,y){
+    const event=new f.host.MouseEvent('pointerdown',{bubbles:true,cancelable:true,button:0,clientX:x,clientY:y});
+    target.dispatchEvent(event);return event.defaultPrevented;
+  }
+  assert.equal(pointer(shell,982,302),true);
+  assert.equal(pointer(shell,700,302),false);
+  const input=f.doc.createElement('input');probe.panel.append(input);input.focus();
+  assert.equal(pointer(input,982,302),false);assert.equal(f.doc.activeElement,input);
+  escape(f);await settle();assert.equal(f.doc.activeElement,origin);
+  assert.equal(pointer(shell,982,302),false);
+});
+
+for (const [version, state, label] of [[pkg.version, 'current', '✓ 已是最新版'], [`${Number(pkg.version.split('.')[0])+1}.0.0`, 'available', '● 发现新版本'], ['0.2.0', 'ahead', '当前版本高于已发布版本']]) {
   test('settings shows remote version and ' + state + ', offering update only for a newer release', async t => {
     const f = await fixture(t, async () => ({ok: true, json: async () => [{id: 123, tag_name: 'v' + version, draft: false, prerelease: true}]}));
     await f.launch('settings'); await f.click('[data-hub-action="check-updates"]');
@@ -164,21 +600,22 @@ for (const [version, state, label] of [[pkg.version, 'current', '✓ 已是最�
   });
 }
 
-test('checking disables duplicate clicks and failure clears stale success and permits retry', async t => {
+test('the check button can cancel an outstanding request and retry after a real failure', async t => {
   let finish, attempt = 0;
   const success = {ok: true, json: async () => [{tag_name: 'v' + pkg.version, draft: false}]};
-  const f = await fixture(t, () => ++attempt === 2 ? new Promise(resolve => {finish = resolve;}) : success);
+  const f = await fixture(t, () => ++attempt === 2 ? new Promise(resolve => {finish = resolve;}) : attempt === 3 ? {ok:false,status:403,json:async()=>({message:'Forbidden'})} : success);
   await f.launch('settings'); await f.click('[data-hub-action="check-updates"]');
   const button = f.query('[data-hub-action="check-updates"]'), status = f.query('[data-hub-update-status]');
-  button.click(); button.click(); button.onclick(); await settle();
-  assert.equal(button.disabled, true); assert.equal(status.textContent, '正在检查…');
+  button.click(); await settle();
+  assert.equal(button.textContent,'取消检查'); assert.equal(status.textContent, '正在检查…');
   assert.equal(f.releaseRequests.length, 2); assert.equal(f.query('[data-hub-latest-version]').parentElement.hidden, true);
-  finish({ok: false, status: 403, json() {throw Error('unused');}}); await settle();
-  assert.equal(status.textContent, '检查更新失败'); assert.equal(button.disabled, false);
-  assert.match(f.query('[data-hub-update-error]').textContent, /HTTP 403/);
-  assert.equal(f.query('[data-hub-latest-version]').parentElement.hidden, true);
+  button.click(); await settle();
+  assert.equal(status.textContent,'已取消检查');assert.equal(f.releaseRequests[1].init.signal.aborted,true);
+  finish({ok:false,status:403});await settle();assert.equal(status.textContent,'已取消检查');
   await f.click('[data-hub-action="check-updates"]');
-  assert.equal(status.textContent, '✓ 已是最新版'); assert.equal(f.releaseRequests.length, 3);
+  assert.equal(status.textContent,'检查更新失败');assert.match(f.query('[data-hub-update-error]').textContent,/HTTP 403/);
+  await f.click('[data-hub-action="check-updates"]');
+  assert.equal(status.textContent, '✓ 已是最新版'); assert.equal(f.releaseRequests.length, 4);
   assert.equal(f.query('[data-hub-update-error]').hidden, true);
 });
 
@@ -194,6 +631,8 @@ test('Hub pagehide aborts a pending check and late results cannot touch the disp
   assert.equal(f.query('[data-hub-panel="settings"]'), null);
   await f.mount(); await f.launch('settings');
   assert.equal(f.query('[data-hub-update-status]').textContent, '尚未检查');
+  assert.equal(f.doc.querySelectorAll('.mm-notice-root').length,1);
+  assert.equal(f.doc.querySelectorAll('[data-mm-notification-styles]').length,1);
   assert.equal(f.query('[data-hub-action="check-updates"]').disabled, false);
 });
 
@@ -266,7 +705,7 @@ test('script removal cleans up new panels and handlers, and reload creates one f
   assert.equal(f.query('[data-action="registry:configure"]'), null);
   f.unmount(); await settle();
   assert.equal(oldButton.onclick, null);
-  assert.equal(f.doc.querySelectorAll('[data-hub-panel], [data-hub-app], #miemie-hub-shell, #miemie-timeline-extension, #meeme-combined-menu').length, 0);
+  assert.equal(f.doc.querySelectorAll('[data-hub-panel], [data-hub-app], #miemie-hub-shell, #miemie-timeline-extension, #meeme-combined-menu, .mm-notice-root, [data-mm-notification-styles]').length, 0);
   assert.equal(f.listeners.length, 0); assert.equal(f.subscriptions.size, 0);
   assert.equal(f.host.__MieMieHub, undefined);
   oldButton.click(); await settle();
@@ -277,14 +716,28 @@ test('script removal cleans up new panels and handlers, and reload creates one f
     assert.equal(f.doc.querySelectorAll('[data-hub-app="' + id + '"]').length, 1);
   }
   assert.equal(f.query('[data-hub-update-status]').textContent, '尚未检查');
+  assert.equal(f.doc.querySelectorAll('.mm-notice-root').length,1);
+  assert.equal(f.doc.querySelectorAll('[data-mm-notification-styles]').length,1);
   assert.equal(f.listeners.length, listenerCount);
 });
 
-test('Extension Center has a semantic sidebar and persistent header login, outside scroll panes',async t=>{
+test('Extension Center keeps Return outside the scrollable capsule navigation and login in the header',async t=>{
  const f=await fixture(t);await f.launch('extension-center');const center=f.query('[data-hub-panel="extension-center"]');
- assert.ok(center.querySelector('.mm-hub-header [data-action="registry:login"]'));
+ const login=center.querySelector('.mm-hub-header [data-action="registry:login"]');
+ assert.ok(login);
  assert.equal(center.querySelector('.mm-hub-body [data-action="registry:login"]'),null);
- for(const id of ['discover','installed','mine']){const b=center.querySelector('[data-center-tab="'+id+'"]');assert.ok(b.title);assert.ok(b.getAttribute('aria-label'));b.click();await settle();assert.equal(b.getAttribute('aria-current'),'page');assert.ok(center.querySelector('.mm-hub-header [data-action="registry:login"]'));}
+ const dock=center.querySelector(':scope > footer.mm-hub-capsule-wrap');
+ assert.ok(dock?.querySelector('.mm-hub-capsule-actions .mm-return'));
+ const tabs=dock.querySelector('.mm-hub-capsule-scroll nav[aria-label="扩展中心导航"]');
+ assert.ok(tabs);
+ assert.equal(center.querySelector('.mm-hub-body nav.mm-ecosystem-tabs'),null);
+ for(const id of ['discover','installed','mine']){
+  const tab=tabs.querySelector('[data-center-tab="'+id+'"]');
+  assert.ok(tab.title);assert.ok(tab.getAttribute('aria-label'));
+  tab.click();await settle();
+  assert.equal(tabs.querySelector('[aria-current=page]'),tab);
+  assert.equal(center.querySelector('.mm-hub-header [data-action="registry:login"]'),login);
+ }
 });
 
 async function surfaceProbe(f,id){
@@ -426,8 +879,10 @@ test('revocation during opening and Hub disposal during closing release Surface 
  await f.host.__MieMieHub.extensions.enable('test.surface.abort');button=f.query('[data-hub-app="test.surface.abort"]');button.getBoundingClientRect=()=>({left:160,top:220,width:60,height:60});
  const again=a.open();await motion.finish();await again;
  const closing=a.close();await settle();assert.equal(a.panel.dataset.surfaceState,'closing');
- f.unmount();await closing;assert.equal(a.panel.isConnected,false);assert.equal(f.doc.querySelector('[data-surface-face]'),null);
- assert.equal(f.query('#meeme-combined-menu'),null);assert.equal(button.style.visibility,'');await motion.finish();
+ const disposed=f.host.__MieMieHub.whenDisposed;
+ f.unmount();assert.equal(f.doc.querySelector('[data-surface-face]'),null);
+ assert.equal(f.query('#meeme-combined-menu'),null);assert.equal(button.style.visibility,'');
+ await closing;await disposed;assert.equal(a.panel.isConnected,false);await motion.finish();
 });
 
 test('full Hub reopen recenters while an Extension round trip preserves the scrolled position',async t=>{
@@ -463,15 +918,21 @@ test('Timeline historical center icon lands in header after morph; resize cancel
  const held=animationProbe(f,true);f.query('[data-hub-app="miemie.timeline"]').click();await settle();f.host.visualViewport.dispatchEvent(new f.host.Event('resize'));await held.finish();
  assert.equal(f.query('[data-surface-hero]'),null);assert.equal(panel.dataset.surfaceState,'open');assert.equal(icon.style.visibility,'');
 });
-for(const exit of ['button','escape'])test('built Hub '+exit+' cancels pending install inspection immediately',async t=>{
+for(const exit of ['button','escape'])test('built Hub '+exit+' backgrounds committed installation and only explicit cancellation aborts it',async t=>{
  const f=await fixture(t,undefined,true);await f.launch('extension-center');
  for(let i=0;i<50&&!f.query('[data-action="pending-fixture:install"]');i++)await settle();
  await f.click('[data-action="pending-fixture:install"]');
  for(let i=0;i<50&&!f.getInstallSignal();i++)await settle();assert.ok(f.getInstallSignal());
  const panel=f.query('[data-hub-panel="extension-center"]'),toast=panel.querySelector('[data-install-progress]');
- assert.equal(toast.parentElement,panel);assert.equal(toast.nextElementSibling,panel.querySelector('.mm-return'));
+ assert.equal(toast.parentElement,panel);assert.equal(toast.nextElementSibling,panel.querySelector(':scope > footer.mm-hub-capsule-wrap'));
  if(exit==='button')panel.querySelector('.mm-return').click();else f.doc.dispatchEvent(new f.host.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
- assert.equal(f.getInstallSignal().aborted,true);assert.equal(toast.hidden,true);await settle();
+ const signal=f.getInstallSignal();
+ assert.equal(signal.aborted,false);assert.equal(toast.hidden,true);await settle();
+ assert.equal(f.query('.mm-notice-root').dataset.mode,'progress');
+ await f.launch('extension-center');assert.equal(toast.hidden,false);
+ assert.equal(f.query('.mm-notice-root').dataset.mode,'idle');
+ toast.querySelector('[data-cancel-install]').click();await settle();
+ assert.equal(signal.aborted,true);assert.equal(toast.hidden,true);
 });
 
 
@@ -501,6 +962,13 @@ test('optional Back consumes exactly one internal layer, then preserves the orig
  assert.equal(f.query('#meeme-combined-menu').hidden,false);assert.equal(f.doc.activeElement?.dataset.hubApp,probe.manifest.id);
  await probe.open();await probe.close();assert.equal(probe.calls,4,'Explicit Close never delegates');
  assert.equal(f.host.__MieMieHub.extensions.requestBack,undefined);assert.equal(f.host.__MieMieHub.back,undefined);
+});
+test('an authored ARIA dialog in an API2 Surface still delegates Escape to its Back handler',async t=>{
+ const f=await fixture(t),{probe}=await backFixture(f,{layers:1});
+ const layer=probe.panel.lastElementChild;
+ layer.setAttribute('role','dialog');layer.setAttribute('aria-modal','true');layer.tabIndex=-1;layer.focus();
+ const event=escape(f);
+ assert.deepEqual([event.defaultPrevented,probe.calls,probe.remaining,probe.panel.hidden],[true,1,0,false]);
 });
 test('one held Escape cannot drain layers or subsequently close the returned Launcher; blur and independent presses recover',async t=>{
  const f=await fixture(t),{probe}=await backFixture(f,{layers:1});
@@ -580,4 +1048,51 @@ test('Safari IME keyCode229 never dispatches coordinated Surface Back',async t=>
  const e=new f.host.KeyboardEvent('keydown',{key:'Escape',keyCode:229,isComposing:false,bubbles:true,cancelable:true});
  probe.panel.dispatchEvent(e);await settle();assert.equal(probe.calls,0);assert.equal(probe.panel.hidden,false);assert.equal(e.defaultPrevented,false);
  escape(f);assert.equal(probe.calls,1);
+});
+
+test('built Hub aborts a standalone compatibility preview on departure without creating a notification', async t=>{
+ const f=await fixture(t,undefined,true);await f.launch('extension-center');
+ const input=f.query('.mm-catalog-search input');input.value='https://github.com/DevelopmentFixture/Example';
+ input.dispatchEvent(new f.host.Event('input',{bubbles:true}));
+ await f.click('[data-action="github:preview"]');
+ const signal=f.getInstallSignal();assert.ok(signal);assert.equal(signal.aborted,false);
+ f.query('[data-hub-panel="extension-center"] .mm-return').click();await settle();
+ assert.equal(signal.aborted,true);assert.equal(f.query('.mm-notice-root').dataset.mode,'idle');
+ assert.equal(f.query('[data-package-preview]'),null);
+});
+
+test('built Hub API2 source renders custom content and precise task navigation without executing actions',async t=>{
+ const f=await fixture(t);let runs=0;
+ const hub=f.host.__MieMieHub;
+ const registration=hub.extensions.provide({schemaVersion:1,apiVersion:2,id:'fixture.notice',name:'Fixture notices',version:'1.0.0'},api=>({activate(){
+   const source=api.registerNotifications({accent:'#9600ff'});
+   source.upsertPanel('state',{renderExpanded(_entry,doc){const table=doc.createElement('table');table.insertRow().insertCell().textContent='Custom status';return table;}});
+   source.upsertTask('target',{title:'Target operation',progress:.4,actions:[{label:'Print target',run:()=>runs++}]});
+ }}));
+ assert.equal((await registration.ready).ok,true);
+ const root=f.query('.mm-notice-root');assert.equal(root.dataset.mode,'progress');
+ const compact=[...root.querySelectorAll('button')].find(button=>button.getAttribute('aria-label')?.startsWith('Target operation'));
+ assert.ok(compact);compact.click();await settle();
+ assert.equal(root.dataset.mode,'expanded');assert.equal(runs,0);
+ const tables=[...root.querySelectorAll('.mm-notice-custom')].map(node=>node.shadowRoot.querySelector('table')).filter(Boolean);
+ assert.equal(tables[0]?.textContent,'Custom status');
+ assert.match(f.doc.activeElement?.getAttribute('aria-label') || '',/Target operation/);
+ const action=[...root.querySelectorAll('button')].find(button=>button.textContent==='Print target');
+ action.click();await settle();assert.equal(runs,1);
+ await registration.release();assert.equal(root.querySelector('.mm-notice-custom'),null);
+});
+
+test('notification root remains in the native layer and yields input during Hub foreground', async t=>{
+ const f=await fixture(t);
+ const root=f.query('.mm-notice-root');
+ assert.equal(root.parentElement,f.doc.body);
+ await f.host.__MieMieHub.open();
+ assert.equal(root.parentElement,f.doc.body);
+ assert.equal(root.hasAttribute('inert'),true);
+ assert.equal(root.getAttribute('aria-hidden'),'true');
+ await f.host.__meemeCombinedUI.toggle();
+ assert.equal(root.parentElement,f.doc.body);
+ assert.equal(f.query('.mm-notice-root'),root);
+ assert.equal(root.hasAttribute('inert'),false);
+ assert.equal(root.hasAttribute('aria-hidden'),false);
 });

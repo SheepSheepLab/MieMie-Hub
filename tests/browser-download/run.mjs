@@ -22,9 +22,10 @@ const script = {type: 'script', enabled: true, name: 'Development Fixture / Test
   content, info: 'Development Fixture / Test Data', button: {enabled: false, buttons: []}, data: {}, export_with: {data: false, button: false}};
 const packageBytes = Buffer.from(JSON.stringify(script));
 const packageName = 'Development-Fixture-1.0.0.json';
-const manifest = {schemaVersion: 1, apiVersion: 1, id: productId, version, name: script.name,
+const fixtureApiVersion = frozenRC ? 1 : 2;
+const manifest = {schemaVersion: 1, apiVersion: fixtureApiVersion, id: productId, version, name: script.name,
   author: 'Development Fixture', description: 'Test data, not a community author.', entry: packageName,
-  repository, license: 'GPL-3.0-or-later', hubApi: {min: 1, max: 1}};
+  repository, license: 'GPL-3.0-or-later', hubApi: {min: fixtureApiVersion, max: fixtureApiVersion}};
 const metadata = {schemaVersion: 1, format: 'tavern-helper-script', productId, version, tag: 'v1.0.0',
   scriptId, manifest, asset: {name: packageName, size: packageBytes.length, sha256: hash(packageBytes)}, contentSha256: hash(content)};
 const metadataBytes = Buffer.from(JSON.stringify(metadata));
@@ -128,10 +129,12 @@ try {
     response.end();
   });
   if (serveOnly) {
-    const configuration = {githubOrigin, repository, relayOrigin, appOrigin, deniedAppOrigin, productId, scriptId, content};
-    const exerciseSource = async function exerciseInBrowser({githubOrigin, repository, base, install = true, timeout = 3000, disposeAfter, reinstall = false}) {
+    const configuration = {githubOrigin, repository, relayOrigin, appOrigin, deniedAppOrigin, productId, scriptId, content, frozenRC};
+    const exerciseSource = async function exerciseInBrowser({githubOrigin, repository, base, install = true, timeout = 3000, disposeAfter, reinstall = false, directBudget = 100, idleBudget = 30000}) {
       const {createExtensionPackageManager} = await import('/src/extension-packages.js');
       let trees = [], writes = 0;
+      const trace = [], start = performance.now();
+      const record = (phase,status='success') => trace.push({phase,status,elapsedMs:performance.now()-start});
       const request = async (url, options) => {
         const binary = url.endsWith('/releases/assets/32');
         const relay = options.method === 'POST';
@@ -210,9 +213,9 @@ try {
         const after=await control({});assert(!result.ok&&result.code==='relay'&&result.writes===0,JSON.stringify(result));
         assert(after.relayPosts===before.relayPosts&&after.deniedOrigins>before.deniedOrigins,'Unapproved preflight was accepted');
       });
-      await check('Relay timeout leaves host tree untouched',async()=>{
+      await check('Relay delay follows the tested build policy',async()=>{
         await control({mode:'slow'});const result=await run({timeout:100});await control({mode:'valid'});
-        assert(!result.ok&&result.code==='timeout'&&result.writes===0&&result.trees.length===0,JSON.stringify(result));
+        assert(configuration.frozenRC ? !result.ok&&result.code==='timeout'&&result.writes===0 : result.ok&&result.writes===1,JSON.stringify(result));
       });
       await check('Teardown aborts browser download before any write',async()=>{
         await control({mode:'slow'});const result=await run({disposeAfter:100});await control({mode:'valid'});
@@ -299,9 +302,9 @@ try {
     assert.equal(result.ok, false); assert.equal(result.code, 'relay'); assert.equal(result.writes, 0);
     assert.equal(observed.relayPosts, before); assert(observed.deniedOrigins > 0);
   });
-  await check('Registry timeout preserves an empty host tree', async () => {
+  await check('Delayed Registry metadata follows the tested build policy', async () => {
     relayMode = 'slow'; const result = await exercise({timeout: 100}); relayMode = 'valid';
-    assert.equal(result.ok, false); assert.equal(result.code, 'timeout'); assert.equal(result.writes, 0); assert.deepEqual(result.trees, []);
+    assert.equal(result.ok,!frozenRC);assert.equal(result.writes,frozenRC?0:1);if(frozenRC)assert.equal(result.code,'timeout');
   });
   await check('teardown aborts the in-flight browser download before any write', async () => {
     relayMode = 'slow'; const result = await exercise({disposeAfter: 100}); relayMode = 'valid';
@@ -314,11 +317,11 @@ try {
     assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.writes, 1);
     assert(observed.hangingDirect > 0); assert(observed.abortedDirect > before);
   });
-  await check('pending native direct plus slow relay reaches the outer deadline without writes', async () => {
+  await check('direct fallback completes when the slow relay responds', async () => {
     hangDirect = true; relayMode = 'slow-package';
     const result = await exercise({timeout: 350});
     hangDirect = false; relayMode = 'valid';
-    assert.equal(result.ok, false); assert.equal(result.code, 'timeout'); assert.equal(result.writes, 0);
+    assert.equal(result.ok,!frozenRC);assert.equal(result.writes,frozenRC?0:1);if(frozenRC)assert.equal(result.code,'timeout');
   });
   await check('native 5s pending package fetch enters locked Relay', async () => {
     hangDirect = true;
@@ -334,10 +337,10 @@ try {
     const result = await exercise({idleBudget: 350}); relayMode = 'valid';
     assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.writes, 1);
   });
-  await check('native stalled relay body hits idle timeout and closes its socket without writes', async () => {
+  await check('stalled relay body is cancelled without writes', async () => {
     relayMode = 'body-stall'; const before = observed.cancelledBodies;
-    const result = await exercise({idleBudget: 200}); relayMode = 'valid';
-    assert.equal(result.ok, false); assert.equal(result.code, 'timeout'); assert.match(result.message, /未收到新数据/);
+    const result = await exercise({idleBudget:200,disposeAfter:frozenRC?undefined:1000}); relayMode = 'valid';
+    assert.equal(result.ok, false); assert.equal(result.code,frozenRC?'timeout':'cancelled');
     assert.equal(result.writes, 0);
     await new Promise(resolve => setTimeout(resolve, 50)); assert(observed.cancelledBodies > before);
   });

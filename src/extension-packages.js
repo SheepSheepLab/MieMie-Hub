@@ -1,27 +1,25 @@
 import {validateExtensionAPIDeclaration, assertExtensionRuntimeCompatibility} from './extension-runtime.js';
 import {applyScriptUpdate} from './script-update-fields.js';
-import {compareSemVer, isGitHubAccessDenied, isGitHubAssetResponseURL, requestPublicGitHubRelease} from './hub-update-check.js';
+import {readPublicRoutes, compareSemVer, createGitHubReleasePageTracker, isGitHubAccessDenied, isGitHubAssetResponseURL, requestPublicGitHubRelease, RELEASE_PAGE_SIZE} from './hub-update-check.js';
 import {registryBaseURL} from './registry-client.js';
 
 // Downloaded scripts are never evaluated by this module. Only the host starts
 // a fully verified package through a guarded content/name tree mutation.
 export const EXTENSION_PACKAGE_METADATA = 'MieMie-Extension-update.json';
 export const EXTENSION_PACKAGE_IDENTITY_PREFIX = '// MieMie-Extension-Build: ';
-export const EXTENSION_PACKAGE_LIMIT = 16 * 1024 * 1024;
-const extensionMetadataLimit = 64 * 1024;
 const extensionVersionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$(?![\s\S])/;
-const extensionIdPattern = /^[a-z0-9][a-z0-9._-]{1,79}$(?![\s\S])/;
+const extensionIdPattern = /^[a-z0-9][a-z0-9._-]*$(?![\s\S])/;
 const extensionHashPattern = /^[a-f0-9]{64}$(?![\s\S])/;
 const extensionLegacyPolisherHash = 'ec6266a8cb4038dadf20c357ef1acb9b7d8239036467c8d13e6ec98ed3a000f4';
 const extensionLegacyPolisherRepository = 'https://github.com/SheepSheepLab/MieMie-Polisher';
 const extensionLegacyPolisherScriptId = '4dd658f1-9d4b-4f74-bba8-305c4ef2a9c8';
-function extensionPackageError(code, message) { return Object.assign(new Error(message), {code}); }
+function extensionPackageError(code, message, evidence) { return Object.assign(new Error(message), {code}, evidence); }
 function extensionObject(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 function extensionVersion(value) { return typeof value === 'string' && extensionVersionPattern.test(value); }
 function extensionId(value) { return typeof value === 'string' && extensionIdPattern.test(value) && value !== 'miemie.hub'; }
 function extensionKeys(value, keys) { return extensionObject(value) && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)); }
 function extensionClone(value) { try {return structuredClone(value);} catch {throw extensionPackageError('host-schema', '脚本树包含无法安全复制的数据。');} }
-function extensionText(value, limit, required = true) {return typeof value === 'string' && (!required || !!value.trim()) && value.length <= limit && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);}
+function extensionText(value, required = true) {return typeof value === 'string' && (!required || !!value.trim()) && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);}
 
 export function parseExtensionRepository(input) {
   let url;
@@ -38,9 +36,9 @@ export function parseExtensionRepository(input) {
 export function validateExtensionManifest(manifest, repository) {
   validateExtensionAPIDeclaration(manifest);
   if (!extensionObject(manifest) || !extensionId(manifest.id)
-      || !extensionVersion(manifest.version) || !extensionText(manifest.name, 80) || !extensionText(manifest.author, 100)
-      || !extensionText(manifest.description, 2000, false) || !extensionText(manifest.entry, 200)
-      || !extensionText(manifest.license, 100)) throw extensionPackageError('manifest', 'Extension Manifest 字段不完整或格式无效。');
+      || !extensionVersion(manifest.version) || !extensionText(manifest.name) || !extensionText(manifest.author)
+      || !extensionText(manifest.description, false) || !extensionText(manifest.entry)
+      || !extensionText(manifest.license)) throw extensionPackageError('manifest', 'Extension Manifest 字段不完整或格式无效。');
   const repo = parseExtensionRepository(manifest.repository);
   if (repository && repo.url.toLowerCase() !== parseExtensionRepository(repository).url.toLowerCase()) throw extensionPackageError('manifest', 'Manifest Repository 与下载仓库不一致。');
   if (manifest.contributes !== undefined && !extensionObject(manifest.contributes)) throw extensionPackageError('manifest', 'contributes 格式无效。');
@@ -48,12 +46,12 @@ export function validateExtensionManifest(manifest, repository) {
   // open(). Runtime still owns launcher execution diagnostics independently.
   if (manifest.contributes?.launcher !== undefined) {
     const launcher = manifest.contributes.launcher;
-    if (!extensionObject(launcher) || !extensionText(launcher.title, 60) || (launcher.icon !== undefined && (typeof launcher.icon !== 'string' || launcher.icon.length > 16))) {
+    if (!extensionObject(launcher) || !extensionText(launcher.title) || (launcher.icon !== undefined && typeof launcher.icon !== 'string')) {
       throw extensionPackageError('manifest', 'Launcher 声明不符合 Extension API 的标题／短文本图标限制。');
     }
   }
   if (manifest.icon !== undefined) {
-    if (!extensionText(manifest.icon, 2048) || manifest.icon.startsWith('//') || /[\\\u0000-\u0020]/.test(manifest.icon)) throw extensionPackageError('manifest', 'Icon 地址无效。');
+    if (!extensionText(manifest.icon) || manifest.icon.startsWith('//') || /[\\\u0000-\u0020]/.test(manifest.icon)) throw extensionPackageError('manifest', 'Icon 地址无效。');
     if (/^[a-z][a-z0-9+.-]*:/i.test(manifest.icon)) {
       let icon; try {icon = new URL(manifest.icon);} catch {}
       if (!icon || icon.protocol !== 'https:' || icon.username || icon.password || icon.port) throw extensionPackageError('manifest', '远程 Icon 必须使用 HTTPS。');
@@ -63,13 +61,13 @@ export function validateExtensionManifest(manifest, repository) {
 }
 
 export function parseExtensionBuildIdentity(content) {
-  if (typeof content !== 'string') return null;
+  if (typeof content !== 'string' || !content.startsWith(EXTENSION_PACKAGE_IDENTITY_PREFIX)) return null;
   const newline = content.indexOf('\n');
-  if (newline < 0 || newline > 2048 || !content.startsWith(EXTENSION_PACKAGE_IDENTITY_PREFIX)) return null;
+  if (newline < 0) return null;
   let identity;
   try {identity = JSON.parse(content.slice(EXTENSION_PACKAGE_IDENTITY_PREFIX.length, newline));} catch {return null;}
   if (!extensionKeys(identity, ['schemaVersion', 'productId', 'version', 'scriptId', 'repository']) || identity.schemaVersion !== 1
-      || !extensionId(identity.productId) || !extensionVersion(identity.version) || !extensionText(identity.scriptId, 200)
+      || !extensionId(identity.productId) || !extensionVersion(identity.version) || !extensionText(identity.scriptId)
       || identity.scriptId === 'e85cd9a3-6352-4b23-938a-6c94d826b4d3' || !content.slice(newline + 1).trim()) return null;
   try {parseExtensionRepository(identity.repository);} catch {return null;}
   return identity;
@@ -85,7 +83,7 @@ function extensionJSON(bytes) {
 function extensionValidateScript(script) {
   const fail = () => {throw extensionPackageError('host-schema', '宿主脚本结构包含未知字段或不受支持的数据；未执行写入。');};
   if (!extensionKeys(script, ['type', 'enabled', 'name', 'id', 'content', 'info', 'button', 'data', 'export_with']) || script.type !== 'script'
-      || typeof script.enabled !== 'boolean' || !extensionText(script.id, 200) || typeof script.name !== 'string'
+      || typeof script.enabled !== 'boolean' || !extensionText(script.id) || typeof script.name !== 'string'
       || typeof script.content !== 'string' || typeof script.info !== 'string' || !extensionObject(script.data)
       || !extensionKeys(script.button, ['enabled', 'buttons']) || typeof script.button.enabled !== 'boolean' || !Array.isArray(script.button.buttons)
       || !extensionKeys(script.export_with, ['data', 'button']) || typeof script.export_with.data !== 'boolean' || typeof script.export_with.button !== 'boolean') fail();
@@ -94,7 +92,7 @@ function extensionValidateScript(script) {
 function extensionValidateTree(trees) {
   if (!Array.isArray(trees)) throw extensionPackageError('host-schema', '全局脚本树格式无效。');
   const entries = [], ids = new Set();
-  const addId = id => {if (!extensionText(id, 200) || ids.has(id)) throw extensionPackageError('host-ambiguous', '脚本树 ID 重复或无效，已拒绝修改。'); ids.add(id);};
+  const addId = id => {if (!extensionText(id) || ids.has(id)) throw extensionPackageError('host-ambiguous', '脚本树 ID 重复或无效，已拒绝修改。'); ids.add(id);};
   const addScript = (script, parent, index, folderEnabled = true) => {extensionValidateScript(script); addId(script.id); entries.push({script, parent, index, folderEnabled});};
   trees.forEach((tree, index) => {
     if (tree?.type === 'script') addScript(tree, trees, index);
@@ -109,10 +107,10 @@ function extensionValidateTree(trees) {
 export function validateExtensionPackageMetadata(metadata, repository, release) {
   if (!extensionKeys(metadata, ['schemaVersion', 'format', 'productId', 'version', 'tag', 'scriptId', 'manifest', 'asset', 'contentSha256'])
       || metadata.schemaVersion !== 1 || metadata.format !== 'tavern-helper-script' || !extensionId(metadata.productId)
-      || !extensionVersion(metadata.version) || metadata.tag !== 'v' + metadata.version || !extensionText(metadata.scriptId, 200)
+      || !extensionVersion(metadata.version) || metadata.tag !== 'v' + metadata.version || !extensionText(metadata.scriptId)
       || metadata.scriptId === 'e85cd9a3-6352-4b23-938a-6c94d826b4d3' || !extensionKeys(metadata.asset, ['name', 'size', 'sha256'])
-      || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,159}\.json$(?![\s\S])/.test(metadata.asset.name || '') || metadata.asset.name === EXTENSION_PACKAGE_METADATA
-      || !Number.isSafeInteger(metadata.asset.size) || metadata.asset.size < 1 || metadata.asset.size > EXTENSION_PACKAGE_LIMIT
+      || !/^[A-Za-z0-9][A-Za-z0-9._-]*\.json$(?![\s\S])/.test(metadata.asset.name || '') || metadata.asset.name === EXTENSION_PACKAGE_METADATA
+      || !Number.isSafeInteger(metadata.asset.size) || metadata.asset.size < 1
       || !extensionHashPattern.test(metadata.asset.sha256 || '') || !extensionHashPattern.test(metadata.contentSha256 || '')) throw extensionPackageError('metadata', '扩展包机器元数据无效。');
   const manifest = validateExtensionManifest(metadata.manifest, repository);
   if (manifest.id !== metadata.productId || manifest.version !== metadata.version || (release && (release.tag_name !== metadata.tag || release.draft !== false))) throw extensionPackageError('metadata', 'Manifest、Release 与包身份或版本不一致。');
@@ -121,7 +119,7 @@ export function validateExtensionPackageMetadata(metadata, repository, release) 
 
 export async function validateExtensionPackage(bytes, metadata, crypto = globalThis.crypto) {
   validateExtensionPackageMetadata(metadata, metadata?.manifest?.repository);
-  if (!bytes?.byteLength || bytes.byteLength > EXTENSION_PACKAGE_LIMIT || bytes.byteLength !== metadata.asset.size || await extensionHash(bytes, crypto) !== metadata.asset.sha256) throw extensionPackageError('hash', 'Extension 文件大小或 SHA-256 不匹配。');
+  if (!bytes?.byteLength || bytes.byteLength !== metadata.asset.size || await extensionHash(bytes, crypto) !== metadata.asset.sha256) throw extensionPackageError('hash', 'Extension 文件大小或 SHA-256 不匹配。');
   const script = extensionJSON(bytes); extensionValidateScript(script);
   const identity = parseExtensionBuildIdentity(script.content);
   if (!identity || script.id !== metadata.scriptId || identity.scriptId !== metadata.scriptId || identity.productId !== metadata.productId
@@ -132,12 +130,14 @@ export async function validateExtensionPackage(bytes, metadata, crypto = globalT
   return script;
 }
 
-export function createExtensionPackageManager({getScriptTrees, updateScriptTreesWith, fetch: request = (...args) => globalThis.fetch(...args),
-  readSavedScript, readSavedScripts, getRunningVersion, persistenceTimeoutMs = 15000, confirmationIntervalMs = 250,
-  crypto = globalThis.crypto, randomUUID = () => crypto.randomUUID(), onChange = () => {}, backup, confirmUninstall, getRegistryBaseURL = () => '', now = Date.now, downloadCacheTtlMs = 120000, metadataTimeoutMs = 15000, assetTimeoutMs = 600000, directAttemptTimeoutMs = 5000,
-  relayResponseTimeoutMs = 60000, assetIdleTimeoutMs = 30000, assetVerificationTimeoutMs = 15000} = {}) {
-  let disposed = false, busy = false;
+export function createExtensionPackageManager({projectInfo, getScriptTrees, updateScriptTreesWith, fetch: request = (...args) => globalThis.fetch(...args),
+  readSavedScript, readSavedScripts, getRunningVersion, watchHostSave, getHostSaveRevision, watchRuntime, confirmationIntervalMs = 500,
+  crypto = globalThis.crypto, randomUUID = () => crypto.randomUUID(), onChange = () => {}, backup, confirmUninstall, getRegistryBaseURL = () => '', now = Date.now, downloadCacheTtlMs = 120000, directAttemptTimeoutMs = 5000} = {}) {
+  let disposed = false;
+  const changing = new Set();
   const controllers = new Set(), legacyContents = new Set(), listeners = new Set();
+  const pendingInstalls = new WeakMap();
+  const saveEvidence = new Map();
   const verifiedManifests = new Map(); // In-memory proof, keyed by exact installed content, never by name/latest version.
   const downloaded = new Map(); let cacheBytes = 0, relayCooldown = null;
   function pruneDownloads() {for (const [key, entry] of downloaded) if (entry.until <= now()) {cacheBytes -= entry.bytes.byteLength; downloaded.delete(key);}}
@@ -175,27 +175,25 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
     if (called !== 1) throw extensionPackageError('host-write', '宿主未执行写入。');
     extensionValidateTree(result); return result;
   }
-  async function deadline(action, milliseconds, outerSignal, message = '扩展操作总时限已到，未完成安装。') {
+  async function cancellable(action, outerSignal) {
     alive(); outerSignal?.throwIfAborted();
     const controller = new AbortController(); controllers.add(controller);
-    let rejectCancelled;
-    const cancelled = new Promise((_, reject) => {rejectCancelled = reject;});
-    const abort = () => rejectCancelled(extensionPackageError('cancelled', '扩展操作已取消。'));
-    controller.signal.addEventListener('abort', abort, {once: true});
-    const propagate = () => controller.abort(); outerSignal?.addEventListener('abort', propagate, {once: true});
-    let timer, finished = false;
-    const arm = (duration = milliseconds, timeoutMessage = message) => {
-      if (finished || controller.signal.aborted) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => {rejectCancelled(extensionPackageError('timeout', timeoutMessage)); controller.abort();}, duration);
-    };
-    arm();
-    try {return await Promise.race([Promise.resolve().then(() => {controller.signal.throwIfAborted(); return action(controller.signal, arm);}), cancelled]);}
-    finally {finished = true; clearTimeout(timer); outerSignal?.removeEventListener('abort', propagate); controllers.delete(controller);}
+    const cancelled = new Promise((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(extensionPackageError('cancelled','扩展操作已取消。')), {once: true});
+    });
+    const propagate = () => controller.abort();
+    outerSignal?.addEventListener('abort',propagate,{once:true});
+    try {
+      return await Promise.race([Promise.resolve().then(()=>{
+        controller.signal.throwIfAborted();return action(controller.signal);
+      }),cancelled]);
+    } finally {
+      outerSignal?.removeEventListener('abort',propagate);controllers.delete(controller);
+    }
   }
-  async function publicBytes(url, {limit, size, binary = false, signal, relayContext, progress = () => {}}) {
+  async function publicBytes(url, {limit, size, binary = false, packageAsset = false, signal, relayContext, progress = () => {}}) {
     let response, relayBase = '', relayURL = '';
-    const direct = async directSignal => {
+    const direct = async (directSignal, arm) => {
       const init = {method: 'GET', headers: {Accept: binary ? 'application/octet-stream' : 'application/vnd.github+json'}, mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: binary ? 'follow' : 'error', cache: 'no-store', signal: directSignal};
       const base = binary ? '' : registryBaseURL(getRegistryBaseURL());
       const response = binary ? await request(url, init) : await requestPublicGitHubRelease(request,url,init,base);
@@ -204,45 +202,42 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
         void response.body?.cancel().catch(() => {});
         throw extensionPackageError('github-access', 'GitHub 拒绝读取公开附件，正在切换安全下载服务。');
       }
-      const bytes = await readPublicResponse(response, {limit, size, binary, signal: directSignal, progress});
+      const onBytes = arm;
+      const bytes = await readPublicResponse(response, {limit, size, binary, packageAsset, signal: directSignal, progress, onBytes});
       if (!binary && registryBaseURL(getRegistryBaseURL()) !== base) throw extensionPackageError('cancelled', '在线服务已切换，请重新预览项目。');
       return bytes;
     };
-    try {
-      // Bound the complete direct transfer, including a stalled response body.
-      // Only this child signal expires; the outer download deadline owns relay.
-      return await (binary && relayContext ? deadline(direct, directAttemptTimeoutMs, signal, 'GitHub 直连停滞，正在切换安全下载服务。') : direct(signal));
-    } catch (error) {
+    const relay = async signal => {
       signal.throwIfAborted();
-      // An upstream access rejection can use the same verified asset relay.
-      // Other HTTP responses and all validation failures remain terminal.
-      if (error?.code && error.code !== 'timeout' && error.code !== 'github-access') throw error;
-      if (binary && relayContext) progress('relaying');
-      if (!binary || !relayContext) throw extensionPackageError('download', '无法读取作者 GitHub Release 信息，请检查网络后重试；未安装扩展。');
+      progress('relaying');
       // GitHub's final Release CDN may omit CORS headers. The configured Registry
       // can transport only Manifest-verified assets, not arbitrary URLs. Never
       // send Tavern cookies, Registry sessions or GitHub credentials to it.
       relayBase = registryBaseURL(getRegistryBaseURL());
       if (!relayBase) throw extensionPackageError('download', '作者 GitHub 附件被浏览器跨域限制拦截，安全下载服务暂不可用，请稍后重试；未安装扩展。');
-      if (relayCooldown?.base === relayBase && relayCooldown.until > now()) throw extensionPackageError('github_rate_limited', 'GitHub 匿名访问额度暂时用完，请在 ' + new Date(relayCooldown.until).toLocaleTimeString() + ' 后重试；本地扩展未被修改。');
+      if (relayCooldown?.base === relayBase && relayCooldown.until > now()) throw extensionPackageError('github_rate_limited', 'GitHub 匿名访问额度暂时用完，请在 ' + new Date(relayCooldown.until).toLocaleTimeString() + ' 后重试；本地扩展未被修改。', {retryAt:relayCooldown.until});
       relayURL = relayBase + '/api/packages/github/asset';
-      const relay = async (relaySignal, arm) => {
-        try {response = await request(relayURL, {method: 'POST', headers: {Accept: 'application/octet-stream', 'Content-Type': 'application/json'},
-          body: JSON.stringify(relayContext), mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store', signal: relaySignal});}
-        catch {relaySignal.throwIfAborted(); throw extensionPackageError('relay', '安全下载服务暂时无法连接，请稍后重试；未安装扩展。');}
-        if (registryBaseURL(getRegistryBaseURL()) !== relayBase) throw extensionPackageError('cancelled', '下载服务已切换，请重新预览项目。');
-        const touch = arm ? () => arm(assetIdleTimeoutMs, '安装包下载长时间未收到新数据，已停止；未完成安装。') : () => {};
-        // Keep one child signal alive across headers AND body. Only real bytes
-        // renew its idle deadline; the parent total cap can never be renewed.
-        return readPublicResponse(response, {limit, size, binary, signal: relaySignal, relayBase, relayURL, progress, onBodyStarted: touch, onBytes: touch});
-      };
-      return limit === EXTENSION_PACKAGE_LIMIT
-        ? deadline(relay, relayResponseTimeoutMs, signal, '安全下载服务响应超时，未完成安装。')
-        : relay(signal);
+      try {response = await request(relayURL, {method: 'POST', headers: {Accept: 'application/octet-stream', 'Content-Type': 'application/json'},
+        body: JSON.stringify(relayContext), mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store', signal});}
+      catch {signal.throwIfAborted(); throw extensionPackageError('relay', '安全下载服务暂时无法连接，请稍后重试；未安装扩展。');}
+      signal.throwIfAborted();
+      if (registryBaseURL(getRegistryBaseURL()) !== relayBase) throw extensionPackageError('cancelled', '下载服务已切换，请重新预览项目。');
+      return readPublicResponse(response, {limit, size, binary, packageAsset, signal, relayBase, relayURL, progress});
+    };
+    const canRelay = error => !error?.code || error.code === 'github-access';
+    if (binary && relayContext && registryBaseURL(getRegistryBaseURL())) {
+      return readPublicRoutes(direct,relay,{signal,idle:directAttemptTimeoutMs,canRelay,
+        transient:error=>['relay','github_unavailable','upstream_timeout','relay_busy','rate_limited','github_rate_limited','origin_denied'].includes(error?.code)});
     }
-    return readPublicResponse(response, {limit, size, binary, signal, relayBase, relayURL, progress});
+    try {return await direct(signal);}
+    catch(error) {
+      signal.throwIfAborted();
+      if (!canRelay(error)) throw error;
+      if (binary && relayContext) return relay(signal);
+      throw extensionPackageError('download', '无法读取作者 GitHub Release 信息，请检查网络后重试；未安装扩展。');
+    }
   }
-  async function readPublicResponse(response, {limit, size, binary, signal, relayBase = '', relayURL = '', progress = () => {}, onBodyStarted = () => {}, onBytes = () => {}}) {
+  async function readPublicResponse(response, {limit, size, binary, packageAsset, signal, relayBase = '', relayURL = '', progress = () => {}, onBytes = () => {}}) {
     signal.throwIfAborted();
     if (relayBase && (response?.url !== relayURL || response.redirected)) throw extensionPackageError('redirect', '安全下载响应地址发生变化，已拒绝安装。');
     if (!relayBase && binary && response?.url && !isGitHubAssetResponseURL(response.url)) throw extensionPackageError('redirect', '附件跳转到不受支持的地址。');
@@ -262,105 +257,124 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
         const at = Date.parse(errorData.retryAt);
         const retryAt = Number.isFinite(at) && at > now() && at <= now() + 86400000 ? at : now() + 60000;
         relayCooldown = {base: relayBase, until: retryAt};
-        throw extensionPackageError('github_rate_limited', 'GitHub 匿名访问额度暂时用完，请在 ' + new Date(retryAt).toLocaleTimeString() + ' 后重试；本地扩展未被修改。');
+        throw extensionPackageError('github_rate_limited', 'GitHub 匿名访问额度暂时用完，请在 ' + new Date(retryAt).toLocaleTimeString() + ' 后重试；本地扩展未被修改。', {httpStatus:response.status,retryAt});
       }
       const messages = {github_unavailable: '安全下载服务暂时无法连接作者 GitHub，请稍后重试', upstream_timeout: '安全下载服务读取 GitHub 文件超时，请稍后重试', relay_busy: '安全下载任务繁忙，请稍后重试', rate_limited: '请求过于频繁，请稍后重试', origin_denied: '安全下载服务暂不支持当前酒馆地址，请联系服务维护者', release_changed: '作者 Release 已发生变化，请重新预览'};
-      if (Object.hasOwn(messages, errorData?.code || '')) throw extensionPackageError(errorData.code, messages[errorData.code] + '；未安装扩展。');
+      if (Object.hasOwn(messages, errorData?.code || '')) throw extensionPackageError(errorData.code, messages[errorData.code] + '；未安装扩展。', {httpStatus:response.status});
     }
     if (!response?.ok || ['opaque', 'opaqueredirect'].includes(response.type)) throw extensionPackageError(relayBase ? 'relay' : 'http',
-      (relayBase ? '安全下载服务暂不可用，请稍后重试' : 'GitHub 请求失败') + (response?.status ? '（HTTP ' + response.status + '）' : '') + '；未安装扩展。');
+      (relayBase ? '安全下载服务暂不可用，请稍后重试' : 'GitHub 请求失败') + (response?.status ? '（HTTP ' + response.status + '）' : '') + '；未安装扩展。', {httpStatus:response?.status});
     if (relayBase) {
       if (response.url !== relayURL || response.redirected) throw extensionPackageError('redirect', '安全下载响应地址发生变化，已拒绝安装。');
     } else if (binary && !isGitHubAssetResponseURL(response.url)) {
       throw extensionPackageError('redirect', '附件跳转到不受支持的地址。');
     }
     const length = response.headers?.get('content-length');
-    if (length && (!/^\d+$/.test(length) || Number(length) > limit)) throw extensionPackageError('size', 'GitHub 响应超过大小限制。');
-    if (!response.body?.getReader) throw extensionPackageError('stream', '浏览器不支持受限流式下载。');
+    if (length && (!/^\d+$/.test(length) || (limit !== undefined && Number(length) > limit))) throw extensionPackageError('size', 'GitHub 响应超过大小限制。');
+
     // Presentation is separate from the private transport watchdog.
     const reportBytes = receivedBytes => {
-      if (binary && limit === EXTENSION_PACKAGE_LIMIT && Number.isSafeInteger(size) && size > 0) {
+      if (packageAsset) {
         try {progress('downloading', {receivedBytes, totalBytes: size});} catch {}
       }
     };
-    onBodyStarted(); reportBytes(0);
+    reportBytes(0);
+    if (!response.body?.getReader) {
+      if (typeof response.arrayBuffer !== 'function') throw extensionPackageError('stream', '宿主未提供二进制响应读取接口。');
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      signal.throwIfAborted();
+      if (relayBase && registryBaseURL(getRegistryBaseURL()) !== relayBase) throw extensionPackageError('cancelled', '下载服务已切换，请重新预览项目。');
+      if (!bytes.length || (limit !== undefined && bytes.length > limit) || (size !== undefined && bytes.length !== size)) throw extensionPackageError('size', '附件大小与 Release 不一致。');
+      reportBytes(bytes.length);
+      return bytes;
+    }
     const reader = response.body.getReader(), chunks = []; let total = 0;
     const cancel = () => {void reader.cancel().catch(() => {});}; signal.addEventListener('abort', cancel, {once: true});
     try {for (;;) {signal.throwIfAborted(); const {done, value} = await reader.read(); signal.throwIfAborted(); if (done) break;
-      total += value.byteLength; if (total > limit || (size !== undefined && total > size)) throw extensionPackageError('size', '附件超过允许大小。');
+      total += value.byteLength; if ((limit !== undefined && total > limit) || (size !== undefined && total > size)) throw extensionPackageError('size', '附件超过允许大小。');
       if (value.byteLength > 0) {onBytes(); chunks.push(value); reportBytes(total);}}}
     finally {signal.removeEventListener('abort', cancel); void reader.cancel().catch(() => {});}
     if (relayBase && registryBaseURL(getRegistryBaseURL()) !== relayBase) throw extensionPackageError('cancelled', '下载服务已切换，请重新预览项目。');
     if (!total || (size !== undefined && total !== size)) throw extensionPackageError('size', '附件大小与 Release 不一致。');
     const bytes = new Uint8Array(total); let offset = 0; for (const chunk of chunks) {bytes.set(chunk, offset); offset += chunk.byteLength;} return bytes;
   }
-  async function query(url, signal, limit = 1024 * 1024) {return deadline(async signal => extensionJSON(await publicBytes(url, {signal, limit})), metadataTimeoutMs, signal, 'GitHub Release 信息验证超时，未完成安装。');}
+  async function query(url, signal) {return cancellable(async signal => extensionJSON(await publicBytes(url, {signal})), signal);}
   function asset(release, name, repo, limit) {
     const found = release.assets?.filter(item => item?.name === name);
     if (!found || found.length !== 1) throw extensionPackageError('asset', 'Release 缺少唯一的 ' + name + '。');
     const item = found[0];
-    if (!Number.isSafeInteger(item.id) || item.id <= 0 || item.state !== 'uploaded' || !Number.isSafeInteger(item.size) || item.size < 1 || item.size > limit
+    if (!Number.isSafeInteger(item.id) || item.id <= 0 || item.state !== 'uploaded' || !Number.isSafeInteger(item.size) || item.size < 1 || (limit !== undefined && item.size > limit)
       || !/^sha256:[a-f0-9]{64}$(?![\s\S])/.test(item.digest || '') || item.url !== repo.api + '/releases/assets/' + item.id
       || item.browser_download_url !== repo.url + '/releases/download/' + release.tag_name + '/' + name) throw extensionPackageError('asset', 'Release Asset ID、地址、大小或 digest 无效。');
     return {id: item.id, name, size: item.size, sha256: item.digest.slice(7), url: item.url, repository: repo.url, releaseId: release.id};
   }
-  async function download(item, limit, signal, progress = () => {}) {return deadline(async signal => {
-    // Short-lived iframe memory only, keyed by the full authoritative asset lock.
-    // Every install still re-reads Release before/after verification. A cache hit
-    // never bypasses digest, package/content hash, identity or write-time checks.
-    pruneDownloads(); const key = JSON.stringify(item), cached = downloaded.get(key);
-    const bytes = cached ? cached.bytes.slice() : await publicBytes(item.url, {signal, limit, size: item.size, binary: true, progress,
-      relayContext: {repository: item.repository, releaseId: item.releaseId, assetId: item.id}});
-    if (limit === EXTENSION_PACKAGE_LIMIT) {
-      if (cached) progress('downloading', {receivedBytes: bytes.byteLength, totalBytes: item.size});
-      progress('verifying');
-    }
-    if (bytes.byteLength !== item.size || bytes.byteLength > limit) throw extensionPackageError('hash', 'GitHub Asset digest 校验失败。');
-    const digest = await deadline(() => extensionHash(bytes, crypto), assetVerificationTimeoutMs, signal, '安装包校验超时，未完成安装。');
-    if (digest !== item.sha256) throw extensionPackageError('hash', 'GitHub Asset digest 校验失败。');
-    signal.throwIfAborted(); alive();
-    if (!cached && downloadCacheTtlMs > 0) {
-      while (downloaded.size && (downloaded.size >= 8 || cacheBytes + bytes.byteLength > 32 * 1024 * 1024)) {
-        const oldest = downloaded.keys().next().value; cacheBytes -= downloaded.get(oldest).bytes.byteLength; downloaded.delete(oldest);
+  async function download(item, signal, progress = () => {}) {
+    const packageAsset = item.name !== EXTENSION_PACKAGE_METADATA;
+    // The verified Release declaration bounds package bytes. The same check applies on the relay path.
+    return cancellable(async signal => {
+      // A cache hit never bypasses digest, identity or write-time Release checks.
+      pruneDownloads(); const key = JSON.stringify(item), cached = downloaded.get(key);
+      const bytes = cached ? cached.bytes.slice() : await publicBytes(item.url, {signal, size: item.size, binary: true, packageAsset, progress,
+        relayContext: {repository: item.repository, releaseId: item.releaseId, assetId: item.id}});
+      if (packageAsset) {
+        if (cached) progress('downloading', {receivedBytes: bytes.byteLength, totalBytes: item.size});
+        progress('verifying');
       }
-      downloaded.set(key, {bytes: bytes.slice(), until: now() + Math.min(downloadCacheTtlMs, 120000)}); cacheBytes += bytes.byteLength;
-    }
-    return bytes;
-  }, limit === extensionMetadataLimit ? metadataTimeoutMs : assetTimeoutMs, signal,
-    limit === extensionMetadataLimit ? 'GitHub 安装包元数据传输超时，未完成安装。' : 'Extension 附件传输总时限已到，未完成安装。');}
+      if (bytes.byteLength !== item.size) throw extensionPackageError('hash', 'GitHub Asset digest 校验失败。');
+      const digest = await extensionHash(bytes, crypto);
+      if (digest !== item.sha256) throw extensionPackageError('hash', 'GitHub Asset digest 校验失败。');
+      signal.throwIfAborted(); alive();
+      const cacheBudget = 32 * 1024 * 1024;
+      if (!cached && downloadCacheTtlMs > 0 && bytes.byteLength <= cacheBudget) {
+        while (downloaded.size && (downloaded.size >= 8 || cacheBytes + bytes.byteLength > cacheBudget)) {
+          const oldest = downloaded.keys().next().value; cacheBytes -= downloaded.get(oldest).bytes.byteLength; downloaded.delete(oldest);
+        }
+        downloaded.set(key, {bytes: bytes.slice(), until: now() + Math.min(downloadCacheTtlMs, 120000)}); cacheBytes += bytes.byteLength;
+      }
+      return bytes;
+    }, signal);
+  }
   async function releaseById(repo, id, signal) {
     if (!Number.isSafeInteger(id) || id < 1) throw extensionPackageError('release', 'Release ID 无效。');
     const release = await query(repo.api + '/releases/' + id, signal);
     if (!extensionObject(release) || release.id !== id || release.draft !== false || !Array.isArray(release.assets) || !extensionVersion(release.tag_name?.slice(1)) || release.tag_name !== 'v' + release.tag_name.slice(1)) throw extensionPackageError('release', 'Release 身份或三段式版本无效。');
+    projectInfo?.captureRelease(repo.url,release);
     return release;
   }
   async function describe(repo, release, signal, progress) {
     if (!release.assets.some(item => item?.name === EXTENSION_PACKAGE_METADATA)) return {repoUrl: repo.url, installable: false, compatibility: 'external', releaseId: release.id, version: release.tag_name.slice(1), tag: release.tag_name, reason: '作者尚未提供标准安装包，请前往 GitHub 获取。'};
-    const metadataAsset = asset(release, EXTENSION_PACKAGE_METADATA, repo, extensionMetadataLimit);
-    const metadata = validateExtensionPackageMetadata(extensionJSON(await download(metadataAsset, extensionMetadataLimit, signal, progress)), repo.url, release);
-    const packageAsset = asset(release, metadata.asset.name, repo, EXTENSION_PACKAGE_LIMIT);
+    const metadataAsset = asset(release, EXTENSION_PACKAGE_METADATA, repo, undefined);
+    const metadata = validateExtensionPackageMetadata(extensionJSON(await download(metadataAsset, signal, progress)), repo.url, release);
+    const packageAsset = asset(release, metadata.asset.name, repo);
     if (packageAsset.size !== metadata.asset.size || packageAsset.sha256 !== metadata.asset.sha256) throw extensionPackageError('metadata', '机器元数据与 GitHub Asset digest 不一致。');
     let reason = '';
     try {assertExtensionRuntimeCompatibility(metadata.manifest);} catch (error) {if (error.code !== 'api-incompatible') throw error; reason = error.message;}
     return {repoUrl: repo.url, installable: !reason, packageValid: true, compatibility: reason ? 'api-incompatible' : 'installable', reason, id: metadata.productId, version: metadata.version, tag: metadata.tag, releaseId: release.id, manifest: metadata.manifest, metadata, asset: packageAsset, metadataAsset};
   }
-  async function inspect(repoUrl, {signal} = {}) {
+  async function inspect(repoUrl, {signal, currentVersion} = {}) {
     alive(); let repo = parseExtensionRepository(repoUrl);
     const info = await query(repo.api, signal);
     if (!extensionObject(info) || info.private !== false || info.full_name?.toLowerCase() !== (repo.owner + '/' + repo.repo).toLowerCase()) throw extensionPackageError('repository', '仓库不存在、不是公开仓库或已重命名；请确认作者地址。');
     // GitHub URLs are case-insensitive, but returned Asset URLs use canonical case.
     repo = parseExtensionRepository('https://github.com/' + info.full_name);
+    projectInfo?.captureAbout(repo.url,info);
+    const repeated = createGitHubReleasePageTracker();
     let highest = null;
-    for (let page = 1; page <= 10; page++) {
-      const releases = await query(repo.api + '/releases?per_page=100&page=' + page, signal);
+    for (let page = 1; ; page++) {
+      const releases = await query(repo.api + '/releases?per_page=' + RELEASE_PAGE_SIZE + '&page=' + page, signal);
       if (!Array.isArray(releases)) throw extensionPackageError('release', 'GitHub Release 列表格式异常。');
+      if (repeated(releases)) throw extensionPackageError('release', 'GitHub 返回了重复的 Release 页，未完成检查。');
+      if (projectInfo && currentVersion) {
+        const current=releases.find(row=>row?.draft===false && row.tag_name==='v'+currentVersion);
+        if (current) projectInfo.captureRelease(repo.url,current);
+      }
       for (const release of releases) if (extensionObject(release) && release.draft === false && Number.isSafeInteger(release.id) && release.id > 0
         && typeof release.tag_name === 'string' && release.tag_name.startsWith('v') && extensionVersion(release.tag_name.slice(1))
         && (!highest || compareSemVer(release.tag_name.slice(1), highest.tag_name.slice(1)) > 0)) highest = release;
-      if (releases.length < 100) break;
-      if (page === 10) throw extensionPackageError('release-limit', 'Release 数量超过第一版扫描限制，未猜测最新版本。');
+      if (releases.length < RELEASE_PAGE_SIZE) break;
     }
     if (!highest) return {repoUrl: repo.url, installable: false, compatibility: 'external', reason: '没有有效三段式 Release，请前往 GitHub。'};
+    projectInfo?.captureRelease(repo.url,highest);
     return describe(repo, await releaseById(repo, highest.id, signal), signal);
   }
   function row(entry) {const value = identity(entry.script); return {...runtimeCompatibility(entry.script), manifest: installedManifest(entry.script), id: value.productId, instanceId: entry.script.id, version: value.version, name: entry.script.name, enabled: entry.script.enabled, folderEnabled: entry.folderEnabled, repoUrl: value.repository, managed: true, legacy: !!value.legacy, scope: 'global'};}
@@ -386,71 +400,160 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
     if (release.tag_name !== 'v' + saved.version) throw extensionPackageError('identity', '对应版本 Release 不匹配，API 状态未确认。');
     const candidate = await describe(repo, release);
     if (!candidate.packageValid || candidate.id !== id || candidate.metadata.scriptId !== identity(saved.script).scriptId) throw extensionPackageError('identity', '没有对应安装身份的可信 Manifest，API 状态未确认。');
-    const bytes = await download(candidate.asset, EXTENSION_PACKAGE_LIMIT);
+    const bytes = await download(candidate.asset);
     const script = await validateExtensionPackage(bytes, candidate.metadata, crypto);
     if (script.content !== saved.content) throw extensionPackageError('identity', '已安装内容与对应发行包不一致，API 状态未确认。');
     const finalRelease = await releaseById(repo, release.id);
-    if (finalRelease.tag_name !== candidate.tag || JSON.stringify(asset(finalRelease, candidate.asset.name, repo, EXTENSION_PACKAGE_LIMIT)) !== JSON.stringify(candidate.asset)
-        || JSON.stringify(asset(finalRelease, EXTENSION_PACKAGE_METADATA, repo, extensionMetadataLimit)) !== JSON.stringify(candidate.metadataAsset)) throw extensionPackageError('release-changed', '核验期间 Release 已变化。');
+    if (finalRelease.tag_name !== candidate.tag || JSON.stringify(asset(finalRelease, candidate.asset.name, repo)) !== JSON.stringify(candidate.asset)
+        || JSON.stringify(asset(finalRelease, EXTENSION_PACKAGE_METADATA, repo, undefined)) !== JSON.stringify(candidate.metadataAsset)) throw extensionPackageError('release-changed', '核验期间 Release 已变化。');
     ensureSnapshot(readTree(), saved);
     rememberManifest(script, candidate.manifest); notify();
     return runtimeCompatibility(script);
   }
-  async function listInstalled({signal} = {}) {
+  async function listInstalled({signal, verifySaved = true, retryTemporary = false} = {}) {
     signal?.throwIfAborted();
     const trees = readTree(); await learnLegacy(trees); alive();
     signal?.throwIfAborted();
     const entries = extensionValidateTree(trees).filter(entry => identity(entry.script));
     const rows = entries.map(row);
     const scripts = new Map(entries.map(entry => [entry.script.id, entry.script]));
-    if (!rows.length || (typeof readSavedScripts !== 'function' && typeof readSavedScript !== 'function')) return rows;
-    const failed = item => ({...item, version: null, persistenceError: '无法核验宿主持久保存版本，请重试；不代表更新成功。'});
+    for (const [id, previous] of saveEvidence) {
+      const current = scripts.get(id);
+      if (current?.content !== previous.content || current.name !== previous.name) saveEvidence.delete(id);
+    }
+    if (!rows.length) return rows;
+    if (!verifySaved) return rows.map(item => ({...item, memoryVersion:item.version, persistenceState:'unchecked', ...saveEvidence.get(item.instanceId)?.status}));
+    if (typeof readSavedScripts !== 'function' && typeof readSavedScript !== 'function') return rows;
+    function showEvidence(item, status) {
+      const {content, name} = scripts.get(item.instanceId);
+      if (!signal?.aborted && !disposed) saveEvidence.set(item.instanceId, {content, name, status});
+      return {...item, memoryVersion:item.version, ...status};
+    }
+    const failed = item => showEvidence(item, {version: null, persistenceState:'error', persistenceError: '无法核验宿主持久保存版本，请重试；不代表更新成功。'});
+    async function readEvidence(action) {
+      const read = () => cancellable(action, signal);
+      try { return await read(); }
+      catch (error) {
+        if (!retryTemporary || error.code !== 'host-temporary') throw error;
+        const header = error.retryAfter?.trim();
+        const requested = /^\d+$/.test(header || '') ? now()+Number(header)*1000 : Date.parse(header || '');
+        const retryAt = Number.isFinite(requested) ? requested : now()+750;
+        await cancellable(waitSignal => new Promise(resolve => {
+          let timer;
+          function stop() {
+            clearTimeout(timer);
+            waitSignal.removeEventListener('abort', stop);
+            resolve();
+          }
+          function wait() {
+            const remaining = retryAt-now();
+            if (remaining <= 0) stop();
+            else timer=setTimeout(wait, Math.min(remaining,2147483647));
+          }
+          waitSignal.addEventListener('abort', stop, {once:true});
+          wait();
+        }), signal);
+        return read();
+      }
+    }
     let savedScripts;
     if (typeof readSavedScripts === 'function') {
-      try {savedScripts = await deadline(signal => readSavedScripts(rows.map(item => item.instanceId), signal), persistenceTimeoutMs, signal);}
+      try {savedScripts = await readEvidence((signal, onProgress) => readSavedScripts(rows.map(item => item.instanceId), signal, onProgress));}
       catch {return rows.map(failed);}
     }
     return Promise.all(rows.map(async item => {
       try {
-        const persisted = savedScripts ? savedScripts.get(item.instanceId) : await deadline(signal => readSavedScript(item.instanceId, signal), persistenceTimeoutMs, signal);
+        const persisted = savedScripts ? savedScripts.get(item.instanceId) : await readEvidence((signal, onProgress) => readSavedScript(item.instanceId, signal, onProgress));
         if (persisted instanceof Error) return failed(item);
         const content = persisted?.content;
         const saved = identity({content: content || ''});
         const memoryIdentity = identity(scripts.get(item.instanceId));
-        if (!saved || saved.productId !== item.id || saved.scriptId !== memoryIdentity.scriptId || parseExtensionRepository(saved.repository).url.toLowerCase() !== parseExtensionRepository(memoryIdentity.repository).url.toLowerCase() || persisted?.id !== item.instanceId || typeof persisted.name !== 'string') return {...item, version: null, persistenceState: persisted == null ? 'pending' : 'error', persistenceError: '尚未确认此脚本已持久保存。'};
-        return {...item, ...runtimeCompatibility(persisted), manifest: installedManifest(persisted), name: persisted.name, version: saved.version, memoryVersion: item.version,
-          persistenceError: content !== scripts.get(item.instanceId).content || persisted.name !== scripts.get(item.instanceId).name ? '内存与已保存脚本不一致，尚未确认更新成功。' : ''};
+        if (!saved || saved.productId !== item.id || saved.scriptId !== memoryIdentity.scriptId || parseExtensionRepository(saved.repository).url.toLowerCase() !== parseExtensionRepository(memoryIdentity.repository).url.toLowerCase() || persisted?.id !== item.instanceId || typeof persisted.name !== 'string') return showEvidence(item, {version: null, persistenceState: persisted == null ? 'pending' : 'error', persistenceError: '尚未确认此脚本已持久保存。'});
+        const matches = content === scripts.get(item.instanceId).content && persisted.name === scripts.get(item.instanceId).name;
+        return showEvidence(item, matches ? {persistenceState:'confirmed', persistenceError:''} : {
+          ...runtimeCompatibility(persisted), manifest: installedManifest(persisted), name: persisted.name, version: saved.version,
+          persistenceState:'mismatch', persistenceError:'内存与已保存脚本不一致，尚未确认更新成功。',
+        });
       } catch {return failed(item);}
     }));
   }
-  async function confirmWritten(saved, content, version, name) {
-    return deadline(async signal => {
-      for (;;) {
+  // Subscribe before checking: a save/registration arriving during the read
+  // must wake the next check. Older hosts without events use a paced fallback.
+  async function waitForEvidence(signal, subscribe, inspect, beforeSave) {
+    let interval = confirmationIntervalMs;
+    for (;;) {
+      signal.throwIfAborted(); alive();
+      let wake, timer, unsubscribe;
+      const stop = () => {wake(); unsubscribe?.(); unsubscribe = undefined; clearTimeout(timer);};
+      const changed = new Promise(resolve => {wake = resolve;});
+      signal.addEventListener('abort', stop, {once:true});
+      try {
+        unsubscribe = subscribe?.(wake);
+        if (beforeSave !== undefined && typeof unsubscribe === 'function' && getHostSaveRevision?.() === beforeSave) {
+          // Do not download the previous settings while the native save is
+          // queued. A missed event triggers a read, never a failed installation.
+          timer = setTimeout(wake, 4000);
+          await changed;
+          beforeSave = undefined;
+          continue;
+        }
+        const result = await inspect();
         signal.throwIfAborted(); alive();
-        const current = locate(readTree(), saved.id);
-        if (current.script.id !== saved.instanceId || current.script.content !== content || current.script.name !== name) throw extensionPackageError('host-write', '重新读取宿主脚本与目标不一致，更新失败。');
+        if (result) return result;
+        if (typeof unsubscribe !== 'function') {
+          timer = setTimeout(wake, interval);
+          interval = Math.min(interval * 2, 10000);
+        }
+        await changed;
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        unsubscribe?.();
+      }
+    }
+  }
+  async function confirmWritten(saved, content, version, name, {signal:outerSignal, installation = false, beforeSave} = {}) {
+    const currentTarget = (code = 'changed') => {
+      const current = locate(readTree(), saved.id);
+      if (current.script.id !== saved.instanceId || current.script.content !== content || current.script.name !== name) {
+        throw extensionPackageError(code, '核验期间脚本已变化，未确认' + (installation ? '安装' : '更新') + '成功。');
+      }
+      return current;
+    };
+    return cancellable(async signal => {
+      currentTarget('host-write');
+      await waitForEvidence(signal, watchHostSave, async () => {
         const persisted = await readSavedScript(saved.instanceId, signal);
         signal.throwIfAborted(); alive();
-        if (persisted?.id === saved.instanceId && persisted?.content === content && persisted?.name === name) {
-          // Recheck after the asynchronous server read: do not overwrite a concurrent edit.
-          const latest = locate(readTree(), saved.id);
-          if (latest.script.id !== saved.instanceId || latest.script.content !== content || latest.script.name !== name) throw extensionPackageError('changed', '确认期间脚本已变化，未确认更新成功。');
-          if (!saved.confirmRuntime || getRunningVersion(saved.id, saved.targetManifest) === version) return latest;
-        } else if (persisted !== null && (persisted?.id !== saved.instanceId || ![saved.content, content].includes(persisted?.content))) throw extensionPackageError('changed', '服务器保存内容与更新前后版本均不一致，请检查并发编辑。');
-        await new Promise((resolve, reject) => {
-          const stop = () => {clearTimeout(timer); reject(extensionPackageError('cancelled', '更新确认已取消。'));};
-          const timer = setTimeout(() => {signal.removeEventListener('abort', stop); resolve();}, confirmationIntervalMs);
-          signal.addEventListener('abort', stop, {once: true});
+        currentTarget();
+        if (persisted?.id === saved.instanceId && persisted.content === content && persisted.name === name) return true;
+        if (persisted !== null && (persisted?.id !== saved.instanceId || ![saved.content, content].includes(persisted?.content)
+            || ![saved.script?.name, name].includes(persisted?.name))) {
+          throw extensionPackageError('changed', '服务器保存的脚本与目标不一致，请检查并发编辑。');
+        }
+        return false;
+      }, beforeSave);
+      // A running iframe may register later. Do not fetch settings again for this.
+      saveEvidence.set(saved.instanceId, {content, name, status:{persistenceState:'confirmed', persistenceError:''}});
+      if (saved.confirmRuntime) {
+        await waitForEvidence(signal, watchRuntime && (wake => watchRuntime(saved.id, wake)), () => {
+          const current = currentTarget();
+          if (!current.script.enabled || !current.folderEnabled) throw extensionPackageError('changed', '扩展已停用，未确认新版运行。');
+          return getRunningVersion(saved.id, saved.targetManifest) === version;
         });
       }
-    }, persistenceTimeoutMs).catch(error => {
-      if (error.code === 'timeout') throw extensionPackageError('persistence', '更新未完成：宿主持久保存或新版运行尚未确认。请查看已保存版本与运行版本；不要重复安装。');
-      throw error;
-    });
+      signal.throwIfAborted(); alive();
+      return currentTarget();
+    }, outerSignal);
   }
   async function snapshot(id) {const trees = readTree(); await learnLegacy(trees); alive(); const entry = locate(trees, id); return {...row(entry), content: entry.script.content, script: extensionClone(entry.script)};}
   function ensureSnapshot(trees, saved) {const entry = locate(trees, saved.id); if (entry.script.id !== saved.instanceId || entry.script.content !== saved.content) throw extensionPackageError('changed', '安装实例或内容已被其他操作修改，请重新检查。'); return entry;}
-  async function exclusive(action) {alive(); if (busy) throw extensionPackageError('busy', '已有扩展安装或管理操作正在进行。'); busy = true; notify(); try {return await action();} finally {busy = false; notify();}}
+  async function exclusive(id, action) {
+    alive();
+    if (changing.has(id)) throw extensionPackageError('busy', '该扩展的操作正在进行。');
+    changing.add(id); notify();
+    try {return await action();} finally {changing.delete(id); notify();}
+  }
   async function lockedCandidate(candidate, signal, progress = () => {}) {
     signal?.throwIfAborted();
     if (candidate?.manifest) assertExtensionRuntimeCompatibility(candidate.manifest);
@@ -462,16 +565,16 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
       || JSON.stringify(fresh.metadata) !== JSON.stringify(candidate.metadata)) throw extensionPackageError('release-changed', '目标 Release 或 Asset 已变化，请重新检查。');
     assertExtensionRuntimeCompatibility(fresh.manifest);
     progress('downloading');
-    const bytes = await download(fresh.asset, EXTENSION_PACKAGE_LIMIT, signal, progress);
+    const bytes = await download(fresh.asset, signal, progress);
     progress('verifying');
     const script = await validateExtensionPackage(bytes, fresh.metadata, crypto); alive();
     signal?.throwIfAborted();
     const finalRelease = await releaseById(repo, fresh.releaseId, signal);
-    if (finalRelease.tag_name !== fresh.tag || JSON.stringify(asset(finalRelease, fresh.asset.name, repo, EXTENSION_PACKAGE_LIMIT)) !== JSON.stringify(fresh.asset)
-      || JSON.stringify(asset(finalRelease, EXTENSION_PACKAGE_METADATA, repo, extensionMetadataLimit)) !== JSON.stringify(fresh.metadataAsset)) throw extensionPackageError('release-changed', '写入前 Release 附件已改变，已取消。');
+    if (finalRelease.tag_name !== fresh.tag || JSON.stringify(asset(finalRelease, fresh.asset.name, repo)) !== JSON.stringify(fresh.asset)
+      || JSON.stringify(asset(finalRelease, EXTENSION_PACKAGE_METADATA, repo, undefined)) !== JSON.stringify(fresh.metadataAsset)) throw extensionPackageError('release-changed', '写入前 Release 附件已改变，已取消。');
     signal?.throwIfAborted(); alive(); return {fresh, script};
   }
-  async function check(id) {const installed = await snapshot(id), candidate = await inspect(installed.repoUrl);
+  async function check(id, {signal} = {}) {const installed = await snapshot(id), candidate = await inspect(installed.repoUrl, {signal,currentVersion:installed.version});
     if (candidate.packageValid && candidate.id !== id) throw extensionPackageError('identity', '仓库当前包属于不同 Extension ID，不允许覆盖。');
     return {...candidate, currentVersion: installed.version, available: !!candidate.installable && compareSemVer(candidate.version, installed.version) > 0};}
   function progressReporter(onProgress) {
@@ -479,9 +582,9 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
   }
   return {
     listInstalled, inspect, check, checkInstalledCompatibility,
-    isBusy: () => busy,
+    isBusy: id => id === undefined ? changing.size > 0 : changing.has(id),
     subscribe(listener) {listeners.add(listener); return () => listeners.delete(listener);},
-    install(candidate, {signal, onProgress} = {}) {return exclusive(async () => {
+    install(candidate, {signal, onProgress} = {}) {return exclusive(candidate?.id, async () => {
       const progress = progressReporter(onProgress);
       progress('verifying');
       signal?.throwIfAborted();
@@ -491,7 +594,8 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
       progress('installing');
       signal?.throwIfAborted();
       const newScript = extensionClone(script); newScript.id = randomUUID(); newScript.enabled = true;
-      if (!extensionText(newScript.id, 200) || newScript.id === script.id) throw extensionPackageError('instance-id', '无法生成独立安装实例 ID。');
+      if (!extensionText(newScript.id) || newScript.id === script.id) throw extensionPackageError('instance-id', '无法生成独立安装实例 ID。');
+      const beforeSave = getHostSaveRevision?.();
       const result = writeTree(trees => {
         signal?.throwIfAborted();
         if (extensionValidateTree(trees).some(entry => identity(entry.script)?.productId === fresh.id || entry.script.id === newScript.id
@@ -500,19 +604,28 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
       });
       const installed = locate(result, fresh.id); if (installed.script.id !== newScript.id || installed.script.content !== script.content) throw extensionPackageError('host-write', '宿主返回安装状态异常，请检查脚本管理。');
       rememberManifest(script, fresh.manifest);
-      return {ok: true, ...row(installed), action: 'installed', persistence: 'unconfirmed'};
+      saveEvidence.set(newScript.id, {content:script.content, name:newScript.name, status:{version:null, persistenceState:'pending', persistenceError:'尚未确认此脚本已持久保存。'}});
+      const resultRow = {ok: true, ...row(installed), action: 'installed', persistence: 'unconfirmed'};
+      pendingInstalls.set(resultRow, {beforeSave, id:fresh.id, instanceId:newScript.id, content:script.content, version:fresh.version, name:newScript.name});
+      return resultRow;
     });},
-    update(id, candidate, {onProgress} = {}) {return exclusive(async () => {
+    async confirmInstallation(result, {signal} = {}) {
+      const expected = pendingInstalls.get(result);
+      if (!expected || typeof readSavedScript !== 'function') throw extensionPackageError('persistence', '宿主保存核验接口不可用。');
+      const confirmed = await confirmWritten(expected, expected.content, expected.version, expected.name, {signal, installation:true, beforeSave:expected.beforeSave});
+      return {ok:true, ...row(confirmed), action:'installed', persistence:'confirmed'};
+    },
+    update(id, candidate, {onProgress, signal} = {}) {return exclusive(id, async () => {
       const progress = progressReporter(onProgress);
       progress('verifying');
-      const saved = await snapshot(id); saved.confirmRuntime = !!(saved.enabled && saved.folderEnabled && typeof getRunningVersion === 'function'); candidate ||= await inspect(saved.repoUrl);
+      const saved = await snapshot(id); saved.confirmRuntime = !!(saved.enabled && saved.folderEnabled && typeof getRunningVersion === 'function'); candidate ||= await inspect(saved.repoUrl, {signal});
       if (candidate?.manifest) assertExtensionRuntimeCompatibility(candidate.manifest);
       if (!candidate?.installable || candidate.id !== id || parseExtensionRepository(candidate.repoUrl).url.toLowerCase() !== parseExtensionRepository(saved.repoUrl).url.toLowerCase()
         || compareSemVer(candidate.version, saved.version) <= 0) throw extensionPackageError('version', '没有来自原作者仓库的更高版本同 ID Extension。');
       if (typeof readSavedScript !== 'function') throw extensionPackageError('persistence', '宿主保存核验接口不可用，未写入更新。');
-      const persistedBefore = await deadline(signal => readSavedScript(saved.instanceId, signal), persistenceTimeoutMs);
+      const persistedBefore = await cancellable(signal => readSavedScript(saved.instanceId, signal), signal);
       if (persistedBefore?.id !== saved.instanceId || persistedBefore?.content !== saved.content || persistedBefore?.name !== saved.script.name) throw extensionPackageError('persistence', '当前内存脚本与服务器保存版本不一致，请先核实保存状态；未写入更新。');
-      const {script, fresh} = await lockedCandidate(candidate, undefined, progress);
+      const {script, fresh} = await lockedCandidate(candidate, signal, progress);
       saved.targetManifest = fresh.manifest;
       const oldIdentity = identity({content: saved.content});
       if (fresh.metadata.scriptId !== oldIdentity.scriptId) throw extensionPackageError('identity', '发布包固定 scriptId 已变化，拒绝跨包覆盖。');
@@ -520,15 +633,18 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
       await backup(extensionClone(saved.script), {id, version: saved.version, reason: 'update'});
       alive();
       progress('installing');
+      signal?.throwIfAborted();
       let expectedName;
+      const beforeSave = getHostSaveRevision?.();
       const result = writeTree(trees => {const entry = ensureSnapshot(trees, saved); expectedName = applyScriptUpdate(entry.script, script.content, fresh.version); return trees;});
       const installed = locate(result, id); if (installed.script.content !== script.content || installed.script.name !== expectedName) throw extensionPackageError('host-write', '宿主未返回目标内容，保存状态待确认。');
       rememberManifest(script, fresh.manifest);
+      saveEvidence.set(saved.instanceId, {content:script.content, name:expectedName, status:{version:saved.version, name:saved.script.name, persistenceState:'mismatch', persistenceError:'尚未确认此脚本已持久保存。'}});
       progress('confirming');
-      const confirmed = await confirmWritten(saved, script.content, fresh.version, expectedName);
+      const confirmed = await confirmWritten(saved, script.content, fresh.version, expectedName, {signal, beforeSave});
       return {ok: true, ...row(confirmed), action: 'updated', persistence: 'confirmed', runtimeConfirmed: saved.confirmRuntime};
     });},
-    setEnabled(id, enabled) {return exclusive(async () => {
+    setEnabled(id, enabled) {return exclusive(id, async () => {
       if (typeof enabled !== 'boolean') throw extensionPackageError('enabled', '启用状态必须是布尔值。'); const saved = await snapshot(id);
       if (enabled) {
         if (!saved.folderEnabled) throw extensionPackageError('folder-disabled', '请先在酒馆助手启用该文件夹。');
@@ -541,15 +657,16 @@ export function createExtensionPackageManager({getScriptTrees, updateScriptTrees
       const installed = locate(result, id); if (installed.script.enabled !== enabled) throw extensionPackageError('host-write', '宿主启用状态未确认。');
       return {ok: true, ...row(installed), action: enabled ? 'enabled' : 'disabled', persistence: 'unconfirmed'};
     });},
-    uninstall(id) {return exclusive(async () => {const saved = await snapshot(id);
+    uninstall(id) {return exclusive(id, async () => {const saved = await snapshot(id);
       if (typeof confirmUninstall === 'function' && await confirmUninstall(extensionClone(saved.script)) === false) throw extensionPackageError('cancelled', '已取消卸载，脚本保留。');
       alive();
       const result = writeTree(trees => {const entry = ensureSnapshot(trees, saved);
         if (JSON.stringify(entry.script) !== JSON.stringify(saved.script)) throw extensionPackageError('changed', '确认期间脚本 data 或其他字段已变化，请重新确认卸载。');
         entry.parent.splice(entry.index, 1); return trees;});
       if (extensionValidateTree(result).some(entry => entry.script.id === saved.instanceId)) throw extensionPackageError('host-write', '宿主未删除目标条目。');
+      saveEvidence.delete(saved.instanceId);
       return {ok: true, id, instanceId: saved.instanceId, action: 'uninstalled', physical: true, persistence: 'unconfirmed'};
     });},
-    dispose() {disposed = true; for (const controller of controllers) controller.abort(); controllers.clear(); listeners.clear(); verifiedManifests.clear(); downloaded.clear(); cacheBytes = 0; relayCooldown = null;},
+    dispose() {disposed = true; for (const controller of controllers) controller.abort(); controllers.clear(); listeners.clear(); verifiedManifests.clear(); saveEvidence.clear(); downloaded.clear(); cacheBytes = 0; relayCooldown = null;},
   };
 }

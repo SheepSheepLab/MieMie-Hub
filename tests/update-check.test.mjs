@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseSemVer, compareSemVer, selectLatestRelease, createHubUpdateChecker, HUB_UPDATE_TIMEOUT_MS} from '../src/hub-update-check.js';
+import {parseSemVer, compareSemVer, selectLatestRelease, createHubUpdateChecker} from '../src/hub-update-check.js';
 
 const release = (tag_name, extra = {}) => ({tag_name, draft: false, prerelease: true, ...extra});
 const response = data => ({ok: true, status: 200, json: async () => data});
@@ -123,14 +123,53 @@ for (const [name, fetch, message] of failures) {
   });
 }
 
-test('partial pagination and the page limit fail instead of claiming to be current', async t => {
-  const full = Array.from({length: 100}, () => release('0.2.0-alpha.3'));
+test('partial pagination fails instead of claiming to be current', async t => {
+  const full = Array.from({length: 100}, (_, index) => release('0.2.0-alpha.3', {id: index + 1}));
   let index = 0;
   const {checker} = setup(t, async () => ++index === 1 ? response(full) : {ok: false, status: 503, json() {}});
   assert.equal((await checker.check()).status, 'failed');
+  assert.match(checker.getState().error, /HTTP 503/);
+});
+
+test('repeated full pages with the same GitHub Release IDs never produce a current result', async t => {
+  const full = Array.from({length: 100}, (_, index) => release('0.2.0-alpha.3', {id: index + 1}));
   const bounded = setup(t, async () => response(full));
   const result = await bounded.checker.check();
-  assert.equal(result.status, 'failed'); assert.match(result.error, /列表过长/); assert.equal(bounded.calls.length, 10);
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /重复/);
+  assert.equal(bounded.calls.length, 2);
+});
+
+function manyReleases(size) {
+  return Array.from({length: size}, (_, index) => release(index === size - 1 ? 'v3.0.0' : 'v0.1.0', {id: index + 1}));
+}
+
+for (const size of [999, 1000, 1001]) {
+  test('direct Hub release checks reach the end of ' + size + ' releases', async t => {
+    const releases = manyReleases(size);
+    const {checker, calls} = setup(t, async url => {
+      assert.equal(new URL(url).origin, 'https://api.github.com');
+      const page = Number(new URL(url).searchParams.get('page'));
+      return response(releases.slice((page - 1) * 100, page * 100));
+    }, {getRegistryBaseURL: () => 'https://registry.example.org'});
+    const result = await checker.check();
+    assert.equal(result.status, 'available');
+    assert.deepEqual(result.targetRelease, {releaseId: size, version: '3.0.0', tag: 'v3.0.0'});
+    assert.deepEqual(calls.map(([url]) => Number(new URL(url).searchParams.get('page'))),
+      Array.from({length: Math.floor(size / 100) + 1}, (_, index) => index + 1));
+  });
+}
+
+test('the relay completes page eleven after direct access is denied', async t => {
+  const releases = manyReleases(1001);
+  const {checker, calls} = setup(t, async url => {
+    const {origin, searchParams} = new URL(url);
+    const page = Number(searchParams.get('page'));
+    if (origin === 'https://api.github.com' && page === 11) return new Response('', {status:429});
+    return {url, ...response(releases.slice((page - 1) * 100, page * 100))};
+  }, {getRegistryBaseURL: () => 'https://registry.example.org'});
+  assert.equal((await checker.check()).targetRelease.releaseId, 1001);
+  assert.equal(calls.length, 12);
 });
 
 test('duplicate checks share one in-flight request and one completion', async t => {
@@ -144,20 +183,38 @@ test('duplicate checks share one in-flight request and one completion', async t 
 });
 
 for (const stage of ['fetch', 'json']) {
-  test('15-second timeout cancels uncooperative ' + stage + ' and ignores late completion', async t => {
+  test('a slow ' + stage + ' still completes after the historical deadline', async t => {
     t.mock.timers.enable({apis: ['setTimeout']});
     let finish;
     const delayed = () => new Promise(resolve => {finish = resolve;});
     const {checker, calls, changes} = setup(t, stage === 'fetch' ? delayed : async () => ({ok: true, json: delayed}));
     const check = checker.check(); await settle();
-    t.mock.timers.tick(HUB_UPDATE_TIMEOUT_MS - 1); assert.equal(checker.getState().status, 'checking');
-    t.mock.timers.tick(1);
-    const result = await check;
-    assert.equal(result.status, 'failed'); assert.match(result.error, /超时/); assert.equal(calls[0][1].signal.aborted, true);
-    finish(stage === 'fetch' ? response([release('9.0.0')]) : [release('9.0.0')]); await settle();
-    assert.deepEqual(changes.map(x => x.status), ['checking', 'failed']);
+    t.mock.timers.tick(60000);
+    assert.equal(checker.getState().status, 'checking');
+    assert.equal(calls[0][1].signal.aborted, false);
+    finish(stage === 'fetch' ? response([release('9.0.0')]) : [release('9.0.0')]);
+    assert.equal((await check).latestVersion, '9.0.0');
+    assert.deepEqual(changes.map(x => x.status), ['checking', 'available']);
   });
 }
+
+for (const mode of ['recover','cancel']) test('slow metadata and mirror failure allow '+mode, async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  let finish;
+  const {checker,calls}=setup(t,async url=>{
+    if (url.startsWith('https://api.github.com/')) return new Promise(resolve=>{finish=resolve;});
+    return {ok:false,url,status:429};
+  },{getRegistryBaseURL:()=> 'https://registry.example.org'});
+  const job=checker.check();await settle();t.mock.timers.tick(3600);await settle();
+  assert.equal(calls.length,2);assert.equal(calls[1][1].credentials,'omit');
+  t.mock.timers.tick(181000);await settle();
+  assert.equal(calls[0][1].signal.aborted,false);
+  assert.equal(checker.getState().status,'checking');
+  if(mode==='cancel')checker.cancel();
+  finish(response([release('9.0.0')]));
+  assert.equal((await job).status,mode==='cancel'?'cancelled':'available');
+  if (mode==='cancel') assert.ok(calls.every(([,init])=>init.signal.aborted));
+});
 
 test('dispose aborts, settles pending checks, suppresses late pages and forbids new requests', async t => {
   let finish;
@@ -170,11 +227,11 @@ test('dispose aborts, settles pending checks, suppresses late pages and forbids 
   assert.deepEqual(changes.map(x => x.status), ['checking']);
 });
 
-test('retry wins over a timed-out result arriving later', async t => {
+test('retry wins over a cancelled result arriving later', async t => {
   t.mock.timers.enable({apis: ['setTimeout']});
   let finish, attempt = 0;
   const {checker} = setup(t, () => ++attempt === 1 ? new Promise(resolve => {finish = resolve;}) : response([release('0.2.0-alpha.3')]));
-  const first = checker.check(); await settle(); t.mock.timers.tick(HUB_UPDATE_TIMEOUT_MS); await first;
+  const first = checker.check(); await settle(); checker.cancel(); assert.equal((await first).status, 'cancelled');
   assert.equal((await checker.check()).status, 'current');
   finish(response([release('99.0.0')])); await settle();
   assert.equal(checker.getState().status, 'current');

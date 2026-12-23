@@ -38,7 +38,7 @@ export function createHoneycombLauncher({host, root, shell, title}) {
   const ripple=doc.createElement('div');ripple.className='mm-launcher-ripple';ripple.setAttribute('aria-hidden','true');
   scroll.append(canvas); root.append(ripple, scroll, hint); root.dataset.open = 'false'; root.inert = true; root.hidden = true;
   let buttons = [], cells = [], hubLabel, geometry, width = 0, height = 0, active = false, disposed = false;
-  let x = 0, drag = null, suppressClick = false, frame = 0, lastTime = 0, generation = 0, restoringFocus = false;
+  let x = 0, drag = null, movingTap = null, suppressClick = false, frame = 0, lastTime = 0, generation = 0, restoringFocus = false;
   const flights = new Set();
   const reduced = () => !!host.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   const raf = fn => host.requestAnimationFrame ? host.requestAnimationFrame(fn) : host.setTimeout(() => fn(Date.now()), 16);
@@ -158,7 +158,7 @@ export function createHoneycombLauncher({host, root, shell, title}) {
   async function close() {
     if (!active || root.dataset.open==='false') return;
     const id=++generation,start=positions(),labelStart={transform:host.getComputedStyle(hubLabel).transform,opacity:host.getComputedStyle(hubLabel).opacity};
-    stopFlights();drag=null;root.inert=true;root.dataset.moving='true';
+    stopFlights();drag=movingTap=null;root.inert=true;root.dataset.moving='true';
     if(frame){cancelRAF(frame);frame=0;}
     const bounds=root.getBoundingClientRect(),dock=shell.getDock(),end={x:dock.x+dock.size/2,y:dock.y+dock.size/2,size:dock.size,opacity:1};
     root.dataset.open='false';
@@ -208,7 +208,11 @@ export function createHoneycombLauncher({host, root, shell, title}) {
   }
   function down(e) {
     if(!active||e.isPrimary===false||(e.button!==undefined&&e.button!==0))return;
-    suppressClick=false;drag={id:e.pointerId,type:e.pointerType,startX:e.clientX,startY:e.clientY,top:scroll.scrollTop,moved:false};
+    // The icon can travel out from under a stationary finger before click.
+    // Keep the original button only for the opening flight, not for scrolling.
+    const app=root.dataset.moving==='true'?e.target.closest?.('[data-hub-app]'):null;
+    movingTap=null;suppressClick=false;
+    drag={id:e.pointerId,type:e.pointerType,startX:e.clientX,startY:e.clientY,top:scroll.scrollTop,moved:false,app};
   }
   function move(e) {
     if(!drag||e.pointerId!==drag.id)return;
@@ -220,8 +224,25 @@ export function createHoneycombLauncher({host, root, shell, title}) {
     if(drag.type==='mouse'){try{scroll.setPointerCapture(e.pointerId);}catch(_){}e.preventDefault();scroll.scrollTop=drag.top-dy;}
     schedule();
   }
-  function end(e) {if(!drag||e.pointerId!==drag.id)return;suppressClick=drag.moved;drag=null;try{scroll.releasePointerCapture(e.pointerId);}catch(_){}schedule();}
-  function click(e) {if(suppressClick&&e.detail!==0){e.preventDefault();e.stopImmediatePropagation();suppressClick=false;}}
+  function end(e) {
+    if(!drag||e.pointerId!==drag.id)return;
+    suppressClick=drag.moved || (!!drag.app && (e.type!=='pointerup' ||
+      Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>LAUNCHER_TUNING.dragThreshold));
+    movingTap=!suppressClick && drag.app ? drag : null;drag=null;
+    try{scroll.releasePointerCapture(e.pointerId);}catch(_){}
+    schedule();
+  }
+  function click(e) {
+    if(e.detail===0)return;
+    const app=movingTap?.app, cancelled=suppressClick;
+    if(movingTap && e.pointerId>0 && e.pointerId!==movingTap.id)return;
+    movingTap=null;suppressClick=false;
+    if(!cancelled && (!app || app.contains(e.target)))return;
+    e.preventDefault();e.stopImmediatePropagation();
+    // Touch browsers can retarget click even after implicit capture of pointerup.
+    // Activate once, only on a real click and only while this menu is current.
+    if(!cancelled && active && !root.inert && !disposed && scroll.contains(app))app.click();
+  }
   function focus(e) {
     if (drag || restoringFocus) return;
     const i=cells.findIndex(cell=>cell.contains(e.target));if(i<0)return;
@@ -231,7 +252,7 @@ export function createHoneycombLauncher({host, root, shell, title}) {
   const listeners={scroll:schedule,pointerdown:down,pointermove:move,pointerup:end,pointercancel:end,lostpointercapture:end,focusin:focus};
   for(const [name,fn]of Object.entries(listeners))scroll.addEventListener(name,fn);
   scroll.addEventListener('click',click,true);
-  return {open,close,settle,setItems,capture,resume,originRect,originElement:origin=>buttons.find(b=>b.dataset.hubApp===origin?.id&&b.isConnected),highlight,suspend(){root.dataset.surface='true';root.inert=true;},resize(){stopFlights();layout();},
+  return {open,close,settle,setItems,capture,resume,originRect,originElement:origin=>buttons.find(b=>b.dataset.hubApp===origin?.id&&b.isConnected),highlight,suspend(){drag=movingTap=null;root.dataset.surface='true';root.inert=true;},resize(){stopFlights();layout();},
     dispose(){disposed=true;++generation;stopFlights();if(frame)cancelRAF(frame);for(const[name,fn]of Object.entries(listeners))scroll.removeEventListener(name,fn);scroll.removeEventListener('click',click,true);shell.releaseOrb();scroll.remove();hint.remove();ripple.remove();},
   };
 }

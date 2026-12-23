@@ -122,7 +122,13 @@ test('B opens from the center with an immediate Hub title; released close motion
  const hubFlight=calls.find(c=>c.el.matches('[data-hub-cell]'));assert.ok(hubFlight,'the real Hub flies back to its Dock');
  assert.equal(hubFlight.options.duration,440);assert.equal(hubFlight.options.delay,0);assert.equal(hubFlight.options.easing,'linear');assert.equal(hubFlight.frames.length,25);assert.equal(hubFlight.frames.at(-1).opacity,1);
  const point=(c,frame)=>{const xy=frame.transform.match(/translate\(([-.\d]+)px,([-.\d]+)px\)/);return {x:parseFloat(c.el.style.left)+parseFloat(c.el.style.width)/2+Number(xy[1]),y:parseFloat(c.el.style.top)+parseFloat(c.el.style.height)/2-f.scroll.scrollTop+Number(xy[2])};};
- const end=point(hubFlight,hubFlight.frames.at(-1));assert.equal(end.x,dock.x+dock.size/2);assert.equal(end.y,dock.y+dock.size/2);
+ // Check the exact CSS displacement. Adding a negative translation back to
+ // a large origin can lose the last bit of a fractional-pixel dock center.
+ const origin=point(hubFlight,{transform:'translate(0px,0px)'});
+ const landing=hubFlight.frames.at(-1).transform.match(/translate\(([-.\d]+)px,([-.\d]+)px\)/);
+ assert.equal(Number(landing[1]),dock.x+dock.size/2-origin.x);
+ assert.equal(Number(landing[2]),dock.y+dock.size/2-origin.y);
+ const end=point(hubFlight,hubFlight.frames.at(-1));
  const start=point(hubFlight,hubFlight.frames[0]),half=point(hubFlight,hubFlight.frames[12]);assert.equal(half.x,(start.x+end.x)/2);assert.equal(half.y,(start.y+end.y)/2);
  for(const c of calls.filter(c=>c.el.querySelector('[data-hub-app]'))){assert.equal(c.options.duration,440);assert.equal(c.options.delay,0);assert.equal(c.frames.length,25);assert.equal(c.frames.at(-1).opacity,0,'children collect into the moving Hub');const target=point(c,c.frames.at(-1));assert.ok(Math.abs(target.x-end.x)<1e-8&&Math.abs(target.y-end.y)<1e-8);assert.ok(Math.abs(Number(c.frames.at(-1).transform.match(/scale\(([^)]+)\)/)[1])-.04)<1e-8);}
  assert.equal(calls.filter(c=>c.el.matches('[data-hub-cell]')).length,1);
@@ -158,4 +164,36 @@ test('Surface origins survive launcher rebuild and resume edge scroll without fo
  Object.assign(f.host,{innerWidth:35,innerHeight:40});
  assert.deepEqual(f.launcher.originRect(origin),{left:0,top:0,width:35,height:40});
  assert.equal(f.launcher.originRect({...origin,rect:null}),null);
+});
+
+for(const kind of ['mouse','touch'])test('an opening app follows its press even when the click lands on '+(kind==='mouse'?'the canvas':'the Hub orb'), async t=>{
+ const f=fixture(t), opening=f.launcher.open(), b=f.root.querySelector('[data-hub-app="test.0"]'), inner=b.appendChild(f.doc.createElement('span'));
+ const landing=kind==='mouse'?f.scroll:f.shell.orb, log=[];
+ b.onclick=()=>log.push('app');f.shell.orb.addEventListener('click',()=>log.push('orb'));
+ const click=(node,detail=1)=>node.dispatchEvent(new f.host.MouseEvent('click',{bubbles:true,cancelable:true,detail}));
+ f.pointer('pointerdown',22,110,kind,inner);
+ await opening;
+ f.pointer('pointerup',22,110,kind,landing);
+ assert.deepEqual(log,[],'do not fire before an actual click');
+ click(landing);
+ assert.deepEqual(log,['app']);
+ click(f.shell.orb,0);
+ assert.deepEqual(log,['app','orb'],'keyboard activation stays with focus');
+ f.pointer('pointerdown',22,110,kind,b);f.pointer('pointerup',22,110,kind,landing);click(landing);
+ assert.equal(log.filter(x=>x==='app').length,1,'settled buttons keep native dispatch');
+});
+test('a cancelled, dragged, detached or replaced moving app never opens',async t=>{
+ const f=fixture(t);let count=0;
+ for(const action of ['cancel','drag','drift','removed','close']){
+  const opening=f.launcher.open(), b=f.root.querySelector('[data-hub-app="test.0"]');
+  b.onclick=()=>count++;
+  f.pointer('pointerdown',22,110,'touch',b);
+  if(action==='drag')f.pointer('pointermove',57,122,'touch',b);
+  f.pointer(action==='cancel'?'pointercancel':'pointerup',action==='drift'?72:22,110,'touch',b);
+  if(action==='removed')f.items(10);
+  if(action==='close')await f.launcher.close();
+  f.scroll.dispatchEvent(new f.host.MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));
+  assert.equal(count,0,action);
+  await opening;await f.launcher.close();
+ }
 });

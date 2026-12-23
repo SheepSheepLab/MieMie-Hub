@@ -25,7 +25,7 @@ function hubHostKeys(value, expected) {
 export function parseHubBuildIdentity(content) {
   if (typeof content !== 'string') return null;
   const newline = content.indexOf('\n');
-  if (newline < 0 || newline > 1024) return null;
+  if (newline < 0) return null;
   const firstLine = content.slice(0, newline);
   if (!firstLine.startsWith(hubHostIdentityPrefix)) return null;
   let identity;

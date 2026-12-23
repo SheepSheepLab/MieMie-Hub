@@ -12,12 +12,17 @@ Copyright © 2026 SheepSheep（以适用法律实际认可的权利范围为限�
 | --- | --- | --- |
 | [assets/hub.png](assets/hub.png) | 咩咩角色／Hub 主入口图标 | 不采用 GPL；适用本素材说明 |
 | [extensions/timeline/icon.png](extensions/timeline/icon.png) | 咩咩角色／时间线图标 | 不采用 GPL；适用本素材说明 |
+| [assets/notification-mascot.png](assets/notification-mascot.png) | 咩咩角色／通知中心待机像素头像 | 不采用 GPL；适用本素材说明 |
 
-SheepSheep 已确认：这些图片均使用 ChatGPT / OpenAI 图像生成功能为咩咩（MieMie）项目生成。早期由其他 AI 生图服务生成的旧版原型不在当前项目中，也不随当前软件分发；不能将其作为本清单图片的来源。此来源记录不将 OpenAI / ChatGPT 列为共同版权人，也不保证生成素材在所有司法辖区均享有排他著作权。
+SheepSheep 已确认：Hub 主入口及时间线图标均使用 ChatGPT / OpenAI 图像生成功能为咩咩（MieMie）项目生成。早期由其他 AI 生图服务生成的旧版原型不在当前项目中，也不随当前软件分发；不能将其作为本清单图片的来源。此来源记录不将 OpenAI / ChatGPT 列为共同版权人，也不保证生成素材在所有司法辖区均享有排他著作权。
 
 alpha.4 使用 SheepSheep 提供的两张修正版 PNG 作为正式源资源：双手比 V 的图片用于 Hub 主图标，手持闹钟的图片用于时间线图标。文件按原始字节纳入，没有重新生成、绘制、改色、缩放或压缩。本次政策更新不修改这些图片文件；授权范围按本文件的生效条款区分。
 
+2027.1.0 本地候选的通知中心像素头像由 SheepSheep 提供，按原始 PNG 字节纳入，用于聊天顶部入口及其界面过渡。
+
 `assets/` 中的 CSS、HTML 及其他软件代码继续适用 [GPL-3.0-or-later](LICENSE)。未来新增的美术文件应另行记录具体文件、来源及使用规则，不能仅凭位于同一目录就推定授权。
+
+蜂窝与右侧栏的系统操作符号采用项目选定的原创手表圆盘稿，按原始字节内嵌 [扩展中心](assets/launcher/watch-center.svg)、[设置](assets/launcher/watch-settings.svg) 与 [缺图回退](assets/launcher/watch-fallback.svg)。它们是软件界面通用图形，随界面代码使用和分发。
 
 ## 素材使用范围
 

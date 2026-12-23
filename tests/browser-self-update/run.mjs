@@ -46,9 +46,9 @@ try {
   }}});
   const gateway=await serve((req,res)=>{if(req.headers.cookie||req.headers.authorization)credentials++;return app.handler(req,res);});
   browser=await chromium.launch({headless:true});const page=await browser.newPage();page.on('console',m=>{if(/CORS|Access-Control-Allow-Origin/.test(m.text()))cors++;});
-  async function run({service=gateway,timeout=5000,dispose=false}={}){
+  async function run({service=gateway,dispose=false}={}){
     await page.goto(origin);
-    return page.evaluate(async({base,upstream,service,timeout,dispose,oldContent,newContent})=>{
+    return page.evaluate(async({base,upstream,service,dispose,oldContent,newContent})=>{
       const {createHubSelfUpdater}=await import('/src/hub-self-update.js');
       const {createHubScriptHost}=await import('/src/hub-script-host.js');
       let trees=[{type:'script',id:'installed-instance',enabled:true,name:'Renamed Hub',content:oldContent,data:{keep:'original'},info:'custom',button:{enabled:false,buttons:[]},export_with:{data:false,button:false}}],writes=0;
@@ -56,15 +56,15 @@ try {
       const updater=createHubSelfUpdater({currentVersion:'0.5.1',host:createHubScriptHost({currentVersion:'0.5.1',getScriptId:()=> 'installed-instance',getScriptTrees:()=>structuredClone(trees),updateScriptTreesWith:fn=>{trees=fn(structuredClone(trees));writes++;return structuredClone(trees);}}),
         storage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},backup:()=>{},getRegistryBaseURL:()=>service,
         readSavedScript:async id=>saved.find(script=>script.id===id)??null,
-        metadataTimeoutMs:timeout,assetTimeoutMs:timeout,fetch:(url,init)=>fetch(url.startsWith(base)?upstream+new URL(url).pathname:url,init)});
+        fetch:(url,init)=>fetch(url.startsWith(base)?upstream+new URL(url).pathname:url,init)});
       const operation=updater.start({releaseId:20,tag:'v0.5.2',version:'0.5.2'});
       if(dispose)setTimeout(()=>updater.dispose(),20);
       try {const state=await operation;return {state,writes,trees,saved,correctContent:trees[0].content===newContent};}finally{updater.dispose();}
-    },{base,upstream,service,timeout,dispose,oldContent:content('0.5.1'),newContent:content('0.5.2')});
+    },{base,upstream,service,dispose,oldContent:content('0.5.1'),newContent:content('0.5.2')});
   }
   const absent=await run({service:''});assert.equal(absent.writes,0);assert.equal(absent.state.status,'failed');assert.ok(blocked>0&&cors>0);
   const good=await run();assert.equal(good.writes,1);assert.equal(good.state.status,'awaiting-reload');assert.ok(good.correctContent);assert.equal(good.trees.length,1);assert.equal(good.trees[0].id,'installed-instance');assert.deepEqual(good.trees[0].data,good.saved[0].data);
-  for(const next of ['tamper','error','slow']){mode=next;const r=await run({timeout:next==='slow'?50:5000});assert.equal(r.writes,0);assert.equal(r.state.status,'failed');}
-  mode='slow';const cancelled=await run({dispose:true});assert.equal(cancelled.writes,0);assert.equal(credentials,0);
-  console.log('PASS 6 real Chromium Hub update CORS paths: absent service, verified fallback, tamper, HTTP failure, timeout, teardown. Instance/data retained; no credentials.');
+  for(const next of ['tamper','error']){mode=next;const r=await run();assert.equal(r.writes,0);assert.equal(r.state.status,'failed');}
+  mode='slow';const slow=await run();assert.equal(slow.writes,1);assert.equal(slow.state.status,'awaiting-reload');assert.ok(slow.correctContent);const cancelled=await run({dispose:true});assert.equal(cancelled.writes,0);assert.equal(credentials,0);
+  console.log('PASS 6 real Chromium Hub update CORS paths: absent service, verified fallback, tamper, HTTP failure, delayed success, teardown. Instance/data retained; no credentials.');
 } finally {await browser?.close();app?.close();for(const s of servers){s.closeAllConnections();await new Promise(r=>s.close(r));}store?.close();}

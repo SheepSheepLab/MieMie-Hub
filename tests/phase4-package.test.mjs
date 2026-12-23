@@ -10,7 +10,7 @@ function system(t,{installed=packageFixture('1.0.0',1),target=packageFixture('2.
  const routes=packageRoutes([...(installed?[installed]:[]),target]), requests=[],backups=[];
  const find=(id)=>tree.flatMap(x=>x.type==='folder'?x.scripts:[x]).find(x=>x.id===id);
  const manager=createExtensionPackageManager({getScriptTrees:()=>clone(tree),updateScriptTreesWith(fn){editWrite?.(tree);tree=fn(clone(tree));writes++;return clone(tree);},
- readSavedScript:async id=>clone(find(id)||null),randomUUID:()=> 'new-instance',crypto:webcrypto,persistenceTimeoutMs:100,confirmationIntervalMs:2,
+ readSavedScript:async id=>clone(find(id)||null),randomUUID:()=> 'new-instance',crypto:webcrypto,confirmationIntervalMs:2,
  backup:async value=>backups.push(value),fetch:async(url,init)=>{requests.push(url);let value=routes[url];if(editFetch)value=await editFetch(url,value,routes);if(value===undefined)throw Error('No fixture route '+url);const r=new Response(typeof value==='string'?value:JSON.stringify(value));Object.defineProperty(r,'url',{value:url});return r;},...options});
  t.after(()=>manager.dispose()); return {manager,tree:()=>clone(tree),set: value=>{tree=clone(value);},writes:()=>writes,requests,backups,routes};
 }
@@ -47,12 +47,12 @@ for(const api of [1,3])test('highest API'+api+' release cannot install/update or
  const fresh=system(t,{installed:null,target:packageFixture('2.0.0',api)});await assert.rejects(fresh.manager.install(await fresh.manager.inspect(PACKAGE_REPO)),errorCode('api-incompatible'));assert.equal(fresh.writes(),0);
 });
 test('API1 to API2 upgrade preserves user tree and waits for first API2 Runtime registration',async t=>{
- let sys,running=null,reads=0;sys=system(t,{manager:{getRunningVersion:()=>running,readSavedScript:async()=>{reads++;if(reads>=4)running='2.0.0';return sys.tree()[0];}}});
- await sys.manager.checkInstalledCompatibility(PACKAGE_PRODUCT);const before=sys.tree()[0];const result=await sys.manager.update(PACKAGE_PRODUCT);assert.equal(result.runtimeConfirmed,true);assert.ok(reads>=4);assert.equal(result.persistence,'confirmed');
+ let sys,checks=0,reads=0;sys=system(t,{manager:{getRunningVersion:()=>++checks>=4?'2.0.0':null,readSavedScript:async()=>{reads++;return sys.tree()[0];}}});
+ await sys.manager.checkInstalledCompatibility(PACKAGE_PRODUCT);const before=sys.tree()[0];const result=await sys.manager.update(PACKAGE_PRODUCT);assert.equal(result.runtimeConfirmed,true);assert.equal(reads,2);assert.equal(checks,4);assert.equal(result.persistence,'confirmed');
  assert.equal(result.instanceId,before.id);assert.equal(result.runtimeCompatibility,'compatible');assert.deepEqual(sys.tree()[0].data,before.data);assert.equal(sys.tree()[0].name,'用户自定义名字 2.0.0');assert.deepEqual(sys.backups[0],before);
 });
 test('API1 to API2 save without Runtime registration is not reported as completed running update',async t=>{
- const sys=system(t,{manager:{getRunningVersion:()=>null,persistenceTimeoutMs:20}});await assert.rejects(sys.manager.update(PACKAGE_PRODUCT),errorCode('persistence'));assert.equal(sys.writes(),1);assert.deepEqual(sys.tree()[0].data,{draft:'保留'});
+ const ctrl=new AbortController();const sys=system(t,{manager:{getRunningVersion:()=>{queueMicrotask(()=>ctrl.abort());return null;}}});await assert.rejects(sys.manager.update(PACKAGE_PRODUCT,undefined,{signal:ctrl.signal}),errorCode('cancelled'));assert.equal(sys.writes(),1);assert.deepEqual(sys.tree()[0].data,{draft:'保留'});
 });
 test('disabled API1 folder upgrade retains every field and does not require or claim running',async t=>{
  const sys=system(t,{manager:{getRunningVersion:()=>null}});const old=sys.tree()[0];old.enabled=false;const folder={type:'folder',id:'folder',name:'User Folder',icon:'x',color:'red',enabled:false,scripts:[old]};sys.set([folder]);

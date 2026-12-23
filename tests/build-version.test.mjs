@@ -83,7 +83,7 @@ test('production build cannot silently ship an empty, placeholder or localhost o
 test('explicit production and local development builds embed their service once without changing product identity', async () => {
   const project=await mkdtemp(path.join(tmpdir(),'miemie-hub-build-modes-'));
   try {
-    for(const name of ['tools','packaging','src','assets','extensions','package.json'])await cp(new URL('../'+name,import.meta.url),path.join(project,name),{recursive:true});
+    for(const name of ['tools','packaging','src','assets','extensions','package.json','about','AUTHORS.md','BRAND.md','ASSETS-LICENSE.md','THIRD_PARTY_NOTICES.md','LICENSE'])await cp(new URL('../'+name,import.meta.url),path.join(project,name),{recursive:true});
     // Fixture configuration only: the build does not contact or claim ownership of this URL.
     for(const [mode,url]of [['production','https://registry.fixture-host.net'],['development','http://127.0.0.1:8787'],['development','']]) {
       await run(process.execPath,[path.join(project,'tools/build.mjs')],{env:{...process.env,MIEMIE_BUILD_MODE:mode,MIEMIE_DEFAULT_REGISTRY_URL:url}});
@@ -95,14 +95,19 @@ test('explicit production and local development builds embed their service once 
   }finally{await rm(project,{recursive:true,force:true});}
 });
 
-test('Hub build embeds each official icon without changing any PNG bytes', async () => {
+test('Hub build embeds each official icon without changing the source bytes', async () => {
   const pkg = JSON.parse(await read('package.json'));
   const script = JSON.parse(await read('build/MieMie-Hub-' + pkg.version + '.json'));
   const assetsLine = script.content.split('\n').find(line => line.startsWith('const HUB_ASSETS='));
   assert.ok(assetsLine?.endsWith(';'));
   const assets = JSON.parse(assetsLine.slice('const HUB_ASSETS='.length, -1));
-  assert.deepEqual(Object.keys(assets.icons), ['home']);
+  assert.deepEqual(Object.keys(assets.icons), ['home','center','settings','fallback']);
   assert.deepEqual(Buffer.from(assets.icons.home.slice('data:image/png;base64,'.length), 'base64'), await read('assets/hub.png'));
+  for(const name of ['center','settings','fallback']) {
+    assert.equal(assets.icons[name], 'data:image/svg+xml;base64,'+(await read('assets/launcher/watch-'+name+'.svg')).toString('base64'));
+  }
+  assert.deepEqual(Buffer.from(assets.notificationMascot.slice('data:image/png;base64,'.length),'base64'), await read('assets/notification-mascot.png'));
+  assert.equal(assets.notificationStyles,(await read('assets/notification-center.css')).toString('utf8'));
   const timelineIcon = 'data:image/png;base64,' + (await read('extensions/timeline/icon.png')).toString('base64');
   assert.ok(script.content.includes(JSON.stringify(timelineIcon)), 'bundled extension embeds original PNG');
 

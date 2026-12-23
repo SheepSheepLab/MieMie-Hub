@@ -23,10 +23,30 @@ test('legacy Dock key still restores the saved edge and position through borrow/
  const dom=new JSDOM('<!doctype html>',{url:'https://fixture.invalid'}),host=dom.window;
  host.localStorage.setItem('meeme_timeline_dock_v1',JSON.stringify({side:'left',ratio:.3}));
  const shell=createHubRoot(host,{shellStyles:'',orbHTML:await read('assets/orb.html'),icons:{home:'data:image/png;base64,AA=='}});
- const before=shell.getDock();assert.equal(before.x,10);assert.equal(before.y,10+.3*(host.innerHeight-84));
+ const before=shell.getDock();assert.equal(before.size,51.2);assert.equal(before.x,10);assert.equal(before.y,10+.3*(host.innerHeight-20-51.2));
  const holder=host.document.createElement('div');shell.root.append(holder);shell.borrowOrb(holder);shell.releaseOrb();
  assert.deepEqual(shell.getDock(),before);assert.equal(JSON.parse(host.localStorage.getItem('meeme_timeline_dock_v1')).ratio,.3);
  shell.dispose();dom.window.close();
+});
+
+test('switching to the 51.2px base resets only legacy sizes, then remembers the newly selected percentage',async t=>{
+ const {window:host}=new JSDOM('<!doctype html>',{url:'https://fixture.invalid'});
+ t.after(()=>host.close());
+ const opts={shellStyles:'',orbHTML:await read('assets/orb.html'),icons:{home:'data:image/png;base64,AA=='}};
+ for(const [size,mode] of [[50,{tucked:true}],[125,{sidebar:true}],[150,{tucked:false}]]){
+  host.localStorage.setItem('miemie_hub_orb_v1',JSON.stringify({size,...mode}));
+  const shell=createHubRoot(host,opts);
+  assert.equal(shell.getDock().size,51.2);
+  assert.equal(shell.getOrbAppearance().tucked,!!mode.tucked);
+  assert.equal(!!shell.getOrbAppearance().sidebar,!!mode.sidebar);
+  shell.setOrbAppearance({size:91});
+  shell.dispose();
+  const next=createHubRoot(host,opts);
+  assert.equal(next.getDock().size,46.592);
+  assert.equal(!!next.getOrbAppearance().sidebar,!!mode.sidebar);
+  assert.equal(next.getOrbAppearance().tucked,!!mode.tucked);
+  next.dispose();
+ }
 });
 
 test('tucked Dock keeps pointer intent separate and cancels the hold timer across viewport changes',async t=>{
@@ -47,7 +67,8 @@ test('tucked Dock keeps pointer intent separate and cancels the hold timer acros
  };
  shell.connect({onToggle:()=>{opens++;},beforeMove:()=>{},onPosition:()=>{}});
  shell.setOrbAppearance({size:150,tucked:true});
- assert.equal(shell.getDock().size,96);assert.equal(shell.getDock().x,-48);
+ assert.equal(shell.getDock().size,64);assert.equal(shell.getDock().x,-32);
+ const radius=shell.getDock().size/2;
  event('pointerenter',8,200,'mouse');assert.equal(shell.orb.hasAttribute('data-dock-hover'),true);
  advance(900);assert.equal(shell.orb.hasAttribute('data-dock-gesture'),false);
  event('pointerdown',8,200,'mouse');event('pointerup',8,200,'mouse');event('click',8,200,'mouse');
@@ -65,14 +86,14 @@ test('tucked Dock keeps pointer intent separate and cancels the hold timer acros
  assert.equal(shape.hasAttribute('hidden'),false);
  assert.match(path.getAttribute('d'),/^M 0 /);
  const tip=path.getAttribute('d').split('C')[1].trim().split(/\s+/).slice(-2).map(Number);
- assert.deepEqual(tip,[parseFloat(shell.orb.style.left)+48,parseFloat(shell.orb.style.top)+48]);
+ assert.deepEqual(tip,[parseFloat(shell.orb.style.left)+radius,parseFloat(shell.orb.style.top)+radius]);
  assert.equal(shell.orb.hasAttribute('data-dock-ready'),false);
  event('pointermove',42,204);assert.equal(shape.hasAttribute('data-ready'),true);
- event('pointermove',58,224);
- assert.equal(parseFloat(shell.orb.style.left)+48,50);
- assert.equal(parseFloat(shell.orb.style.top)+48,tip[1],'pull stays on its horizontal axis');
+ event('pointermove',46,224);
+ assert.equal(parseFloat(shell.orb.style.left)+radius,38);
+ assert.equal(parseFloat(shell.orb.style.top)+radius,tip[1],'pull stays on its horizontal axis');
  event('pointermove',150,204);
- assert.equal(parseFloat(shell.orb.style.left)+48,58);
+ assert.equal(parseFloat(shell.orb.style.left)+radius,42);
  event('pointermove',42,260);assert.equal(shell.orb.hasAttribute('data-dock-ready'),false);
  event('pointermove',42,204);event('pointerup',42,204);
  assert.equal(shell.orb.hasAttribute('data-dock-ready'),false);
@@ -84,17 +105,17 @@ test('tucked Dock keeps pointer intent separate and cancels the hold timer acros
  event('pointerdown',8,200,'mouse');event('pointermove',11,202,'mouse');
  advance(899);assert.notEqual(shell.orb.dataset.dockGesture,'grabbed');
  advance(1);assert.equal(shell.orb.dataset.dockGesture,'grabbed');
- assert.equal(parseFloat(shell.orb.style.left)+48,11);assert.equal(parseFloat(shell.orb.style.top)+48,202);
+ assert.equal(parseFloat(shell.orb.style.left)+radius,11);assert.equal(parseFloat(shell.orb.style.top)+radius,202);
  event('pointermove',10,203,'mouse');
- assert.equal(parseFloat(shell.orb.style.left)+48,10);assert.equal(parseFloat(shell.orb.style.top)+48,203);
+ assert.equal(parseFloat(shell.orb.style.left)+radius,10);assert.equal(parseFloat(shell.orb.style.top)+radius,203);
  event('pointermove',360,510,'mouse');event('pointerup',360,510,'mouse');event('click',360,510,'mouse');
  assert.equal(opens,3);assert.equal(shell.getDock().direction,-1);
  assert.equal(JSON.parse(host.localStorage.getItem('meeme_timeline_dock_v1')).side,'right');
  event('pointerdown',375,510);advance(899);
  assert.notEqual(shell.orb.dataset.dockGesture,'grabbed');
  advance(1);assert.equal(shell.orb.dataset.dockGesture,'grabbed');
- assert.equal(parseFloat(shell.orb.style.left)+48,375);
- event('pointerup',375,510);assert.equal(parseFloat(shell.orb.style.left)+48,390);
+ assert.equal(parseFloat(shell.orb.style.left)+radius,375);
+ event('pointerup',375,510);assert.equal(parseFloat(shell.orb.style.left)+radius,390);
  event('pointerdown',375,510);event('pointermove',340,510);
  assert.match(path.getAttribute('d'),/^M 390 /);
  event('pointercancel',340,510);

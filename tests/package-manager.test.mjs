@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto, createHash} from 'node:crypto';
+import {createHubSavedScriptReader} from '../src/hub-self-update.js';
 import {createExtensionPackageManager, parseExtensionRepository, validateExtensionManifest, validateExtensionPackageMetadata,
-  validateExtensionPackage, parseExtensionBuildIdentity, EXTENSION_PACKAGE_METADATA, EXTENSION_PACKAGE_LIMIT} from '../src/extension-packages.js';
+  validateExtensionPackage, parseExtensionBuildIdentity, EXTENSION_PACKAGE_METADATA} from '../src/extension-packages.js';
 
 // Deliberately inert development fixtures, never presented as community works.
 const REPO = 'https://github.com/DevelopmentFixture/Example';
@@ -47,13 +48,120 @@ function setup(t, f = fixture(), options = {}) {
   };
   const find = (list,id) => list.flatMap(x => x.type === 'folder' ? find(x.scripts,id) : x.id === id ? [x] : []);
   const manager = createExtensionPackageManager({readSavedScript: async id => clone(find(trees,id)[0] || null),
-    persistenceTimeoutMs: 100, confirmationIntervalMs: 2, getScriptTrees: () => clone(trees), updateScriptTreesWith(updater, scope) {
+    confirmationIntervalMs: 2, getScriptTrees: () => clone(trees), updateScriptTreesWith(updater, scope) {
     assert.deepEqual(scope, {type: 'global'}); options.beforeWrite?.(trees);
     const result = updater(clone(trees)); assert.equal(typeof result?.then, 'undefined'); trees = result; writes++; return clone(trees);
   }, fetch: options.fetch || baseRequest, crypto: webcrypto, randomUUID: () => 'fresh-instance', backup: options.noBackup ? undefined : async value => {backups.push(value);},
   metadataTimeoutMs: 100, assetTimeoutMs: 100, ...options.manager});
   t.after(() => manager.dispose());
   return {manager, calls, backups, baseRequest, read: () => clone(trees), writes: () => writes, edit: fn => fn(trees)};
+}
+
+test('package inspection accepts GitHub release listings over one MiB and verifies the selected release',async t=>{
+  const f=fixture(), releases=[f.release,...Array.from({length:75},(_,i)=>({
+    id:1000+i,tag_name:'v0.0.'+i,draft:false,body:'release notes '.repeat(1200),
+  }))];
+  assert.ok(encode(releases).length>1024*1024);
+  const sys=setup(t,f,{releases,manager:{metadataTimeoutMs:5000}});
+  const candidate=await sys.manager.inspect(REPO);
+  assert.equal(candidate.installable,true);assert.equal(candidate.version,f.version);assert.equal(sys.writes(),0);
+});
+
+test('the Registry release-query accepts large complete responses and still verifies Release assets',async t=>{
+  const f=fixture(), base='https://registry.example';
+  const info={private:false,full_name:'DevelopmentFixture/Example'};
+  const releases=encode([{...f.release,body:'x'.repeat(1024*1024)}]);
+  const allowed=new Set([API,API+'/releases?per_page=100&page=1']);
+  const sys=setup(t,f,{manager:{getRegistryBaseURL:()=>base,metadataTimeoutMs:5000},fetch:async url=>{
+    if(allowed.has(url))return response('denied',url,403);
+    if(url===base+'/api/github/repos/DevelopmentFixture/Example')return response(encode(info),url);
+    if(url.startsWith(base+'/api/github/repos/DevelopmentFixture/Example/releases?'))return response(releases,url);
+    return sys.baseRequest(url);
+  }});
+  assert.equal((await sys.manager.inspect(REPO)).version,f.version);assert.equal(sys.writes(),0);
+});
+
+for (const ending of ['continues', 'stalls', 'cancelled', 'no headers']) {
+  test('host persistence waits through idle periods: ' + ending, async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    const data=encode({settings:JSON.stringify({extension_settings:{tavern_helper:{script:{scripts:[script(),other()]}}}})});
+    const controller=new AbortController();
+    let receivedSignal, body, sendHeaders, cancelled=false;
+    const reader=createHubSavedScriptReader({origin:'https://local.example',getRequestHeaders:()=>({}),
+      fetch:async(_url,{signal})=>{
+        receivedSignal=signal;
+        if (ending==='no headers') return new Promise(resolve=>{sendHeaders=()=>resolve(new Response(data));});
+        return new Response(new ReadableStream({start(stream){body=stream;},cancel(){cancelled=true;}}));
+      }});
+    const sys=setup(t,fixture(),{manager:{readSavedScript:reader,readSavedScripts:reader.readMany}});
+    const job=sys.manager.listInstalled({signal:controller.signal});
+    await flushTransfer();
+    assert.ok(receivedSignal);
+    if(ending==='no headers'){
+      t.mock.timers.tick(180000);assert.equal(receivedSignal.aborted,false);sendHeaders();
+    } else {
+      t.mock.timers.tick(8000);body.enqueue(data.subarray(0,20));await flushTransfer();
+      if(ending==='cancelled')controller.abort();
+      else if(ending==='stalls'){
+        t.mock.timers.tick(7000);
+        body.enqueue(new Uint8Array());await flushTransfer();
+        assert.equal(receivedSignal.aborted,false);
+        t.mock.timers.tick(180000);await flushTransfer();assert.equal(receivedSignal.aborted,false);
+        body.enqueue(data.subarray(20));body.close();
+      } else {
+        t.mock.timers.tick(8000);await flushTransfer();
+        assert.equal(receivedSignal.aborted,false);
+        body.enqueue(data.subarray(20,40));await flushTransfer();
+        t.mock.timers.tick(8000);body.enqueue(data.subarray(40));body.close();
+      }
+    }
+    const [row]=await job;
+    assert.equal(row.persistenceState,ending==='cancelled'?'error':'confirmed');
+    assert.equal(receivedSignal.aborted,ending==='cancelled');
+    assert.equal(cancelled,ending==='cancelled');
+    assert.equal(sys.writes(),0);
+  });
+}
+
+for (const scenario of ['seconds', 'date', 'no header', 'cancelled', 'automatic', 'permission', 'invalid JSON', 'second failure']) {
+  test('explicit save recovery: ' + scenario, async t => {
+    t.mock.timers.enable({apis:['setTimeout','Date'],now:new Date('2026-01-01T00:00:00Z')});
+    const outer=new AbortController();
+    let reads=0;
+    const minutesLater=new Date(Date.now()+20_000).toUTCString();
+    const retryAfter=scenario==='date'?minutesLater:scenario==='no header'?null:'20';
+    const delay=retryAfter===null?750:20_000;
+    const reader=createHubSavedScriptReader({origin:'https://local.example',getRequestHeaders:()=>({}),
+      fetch:async(url,{method})=>{
+        assert.equal(url,'https://local.example/api/settings/get');
+        assert.equal(method,'POST');
+        reads++;
+        if(scenario==='invalid JSON')return new Response('wrong');
+        if(scenario==='permission')return new Response('',{status:403});
+        if(reads===1||scenario==='second failure')return new Response('',{status:503,headers:retryAfter?{'Retry-After':retryAfter}:{}});
+        return Response.json({settings:JSON.stringify({extension_settings:{tavern_helper:{script:{scripts:[script(),other()]}}}})});
+      }});
+    const sys=setup(t,fixture(),{manager:{readSavedScript:reader,readSavedScripts:reader.readMany}});
+    const normal=await sys.manager.listInstalled({verifySaved:false});
+    assert.equal(normal[0].persistenceState,'unchecked');
+    assert.equal(reads,0);
+    const retryTemporary=scenario!=='automatic';
+    const job=sys.manager.listInstalled({signal:outer.signal,retryTemporary});
+    await flushTransfer();
+    assert.equal(reads,1);
+    t.mock.timers.tick(delay-1);
+    await flushTransfer();
+    assert.equal(reads,1);
+    if(scenario==='cancelled')outer.abort();
+    t.mock.timers.tick(1);
+    const [row]=await job;
+    t.mock.timers.tick(delay+10000);
+    await flushTransfer();
+    const confirmed=['seconds','date','no header'].includes(scenario);
+    assert.equal(reads,confirmed||scenario==='second failure'?2:1);
+    assert.equal(row.persistenceState,confirmed?'confirmed':'error');
+    assert.equal(sys.writes(),0);
+  });
 }
 
 test('repository URLs accept only public GitHub repo shape, never proxies or credentials', () => {
@@ -76,7 +184,7 @@ test('build identity is explicit and never guessed from product name', () => {
 
 test('metadata rejects identity, tag, size, hash and arbitrary download URL conflicts', () => {
   const f = fixture(); assert.deepEqual(validateExtensionPackageMetadata(f.metadata, REPO, f.release), f.metadata);
-  for (const patch of [{schemaVersion: 2}, {productId: 'miemie.hub'}, {version: '1.0.2-alpha.1'}, {tag: 'v1.0.3'}, {contentSha256: 'bad'}, {downloadUrl: 'https://evil.test'}, {asset: {...f.metadata.asset, name: '../x.json'}}, {asset: {...f.metadata.asset, size: EXTENSION_PACKAGE_LIMIT + 1}}, {manifest: {...f.metadata.manifest, id: 'fixture.other'}}]) assert.throws(() => validateExtensionPackageMetadata({...f.metadata, ...patch}, REPO, f.release));
+  for (const patch of [{schemaVersion: 2}, {productId: 'miemie.hub'}, {version: '1.0.2-alpha.1'}, {tag: 'v1.0.3'}, {contentSha256: 'bad'}, {downloadUrl: 'https://evil.test'}, {asset: {...f.metadata.asset, name: '../x.json'}}, {asset: {...f.metadata.asset, size: Number.MAX_SAFE_INTEGER + 1}}, {manifest: {...f.metadata.manifest, id: 'fixture.other'}}]) assert.throws(() => validateExtensionPackageMetadata({...f.metadata, ...patch}, REPO, f.release));
 });
 
 test('raw package and content hashes verified before accepting single-script package', async () => {
@@ -89,11 +197,62 @@ test('raw package and content hashes verified before accepting single-script pac
   }
 });
 
+test('direct third-party package above the Registry limit installs and confirms the exact host script', async t => {
+  const packageScript = script('1.0.2', {id: PACKAGE_ID, data: {}, content: content('1.0.2') + '\n/*' + 'x'.repeat(16 * 1024 * 1024) + '*/'});
+  const f = fixture({script: packageScript});
+  const sys = setup(t, f, {trees:[], manager:{getRegistryBaseURL:()=>'https://relay.example',
+    assetTimeoutMs:5000, directAttemptTimeoutMs:5000}});
+  const candidate = await sys.manager.inspect(REPO);
+  assert.equal(candidate.installable,true);
+  const install = await sys.manager.install(candidate);
+  const confirmed = await sys.manager.confirmInstallation(install);
+  assert.equal(confirmed.persistence,'confirmed');
+  assert.equal(hash(sys.read()[0].content),f.metadata.contentSha256);
+  assert.equal(sys.writes(),1);
+  assert.ok(sys.calls.every(call=>!call.url.startsWith('https://relay.example/')));
+});
+
+test('third-party large asset still verifies the declared size, hash and identity via the relay after CORS failure', async t => {
+  const packageScript = script('1.0.2', {id: PACKAGE_ID, data: {}, content: content('1.0.2') + '\n/*' + 'x'.repeat(16 * 1024 * 1024) + '*/'});
+  const f = fixture({script:packageScript});
+  const sys = setup(t, f, {trees:[], manager:{getRegistryBaseURL:()=>'https://relay.example',
+    assetTimeoutMs:5000, fetch:async (url,init)=>{
+      if(url === f.release.assets[0].url)throw new TypeError('fixture CORS failure');
+      if(url==='https://relay.example/api/packages/github/asset'){assert.equal(init.credentials,'omit');return response(f.bytes,url);}
+      return sys.baseRequest(url,init);
+    }}});
+  const candidate = await sys.manager.inspect(REPO);
+  const installed=await sys.manager.install(candidate);
+  assert.equal((await sys.manager.confirmInstallation(installed)).persistence,'confirmed');
+  assert.equal(hash(sys.read()[0].content),f.metadata.contentSha256);assert.equal(sys.writes(),1);
+});
+
 test('inspect reads author repository, ignores drafts/invalid tags and compares all versions', async t => {
   const f = fixture(); const sys = setup(t, f, {releases: [{...f.release, tag_name: 'v1.0.1'}, {...f.release, tag_name: 'v99.0.0', draft: true}, {...f.release, tag_name: 'banana'}, {...f.release, tag_name: 'v1.0.3-alpha.1'}, f.release]});
   const candidate = await sys.manager.inspect(REPO); assert.equal(candidate.installable, true); assert.equal(candidate.version, '1.0.2'); assert.equal(candidate.manifest.author, 'Test Data');
   for (const {url, init} of sys.calls) {assert.ok(url.startsWith(API)); assert.equal(init.credentials, 'omit'); assert.equal(init.mode, 'cors'); assert.equal(init.referrerPolicy, 'no-referrer'); assert.equal('Authorization' in init.headers, false);}
 });
+
+for (const size of [999, 1000, 1001]) {
+  test('direct third-party package inspection reaches the end of ' + size + ' releases', async t => {
+    const f = fixture();
+    const releases = Array.from({length:size - 1}, (_, index) => ({id:index + 1001, tag_name:'v1.0.1', draft:false}));
+    releases.push(f.release);
+    const pages = [];
+    const sys = setup(t, f, {fetch: async (url, init) => {
+      if (!url.startsWith(API + '/releases?')) return sys.baseRequest(url, init);
+      const page = Number(new URL(url).searchParams.get('page'));
+      pages.push(page);
+      return response(encode(releases.slice((page - 1) * 100, page * 100)), url);
+    }});
+    const candidate = await sys.manager.inspect(REPO);
+    assert.equal(candidate.installable, true);
+    assert.equal(candidate.releaseId, 201);
+    assert.equal(candidate.version, '1.0.2');
+    assert.deepEqual(pages, Array.from({length: Math.floor(size / 100) + 1}, (_, index) => index + 1));
+    assert.equal(sys.writes(), 0);
+  });
+}
 
 test('public GitHub without package metadata or releases remains external-only', async t => {
   const f = fixture({release: {id: 201, tag_name: 'v1.0.2', draft: false, assets: []}}); const sys = setup(t, f);
@@ -193,16 +352,19 @@ test('HTTP/rate-limit, network/CORS and untrusted redirect fail before script wr
   const sys = setup(t, fixture(), {redirect: 'https://third-party-proxy.invalid/file'}); await assert.rejects(sys.manager.update(ID), code('redirect')); assert.equal(sys.writes(), 0);
 });
 
-test('timeout and teardown cancel non-cooperative fetch without later writes', async t => {
-  const hung = setup(t, fixture(), {fetch: () => new Promise(() => {}), manager: {metadataTimeoutMs: 10}});
-  await assert.rejects(hung.manager.inspect(REPO), code('timeout')); assert.equal(hung.writes(), 0);
+test('player cancellation and teardown stop non-cooperative fetch without later writes', async t => {
+  let started=false;
+  const hung = setup(t,fixture(),{fetch:()=>{started=true;return new Promise(()=>{});}});
+  const ctrl=new AbortController(), inspect=hung.manager.inspect(REPO,{signal:ctrl.signal});
+  await waitTransfer(()=>started);ctrl.abort();await assert.rejects(inspect,code('cancelled')); assert.equal(hung.writes(), 0);
   const sys = setup(t, fixture(), {fetch: () => new Promise(() => {})}); const pending = sys.manager.update(ID);
   await new Promise(resolve => setImmediate(resolve)); sys.manager.dispose(); await assert.rejects(pending, code('cancelled')); assert.equal(sys.writes(), 0);
 });
 
 test('duplicate clicks reject a second mutation while the first is active', async t => {
-  const sys = setup(t, fixture(), {fetch: () => new Promise(() => {}), manager: {metadataTimeoutMs: 15}});
-  const first = sys.manager.update(ID); await assert.rejects(sys.manager.update(ID), code('busy')); await assert.rejects(first, code('timeout')); assert.equal(sys.writes(), 0);
+  let started=false;
+  const sys=setup(t,fixture(),{fetch:()=>{started=true;return new Promise(()=>{});}});
+  const first = sys.manager.update(ID); await assert.rejects(sys.manager.update(ID), code('busy')); await waitTransfer(()=>started);sys.manager.dispose();await assert.rejects(first,code('cancelled')); assert.equal(sys.writes(), 0);
 });
 
 test('async host writes and missing APIs refuse operation instead of claiming success', async t => {
@@ -238,10 +400,13 @@ test('background Extension without open or Launcher runs through physical comple
   assert.equal((await sys.manager.listInstalled()).length, 0); assert.deepEqual(sys.read(), [other()]);
 });
 
-test('malformed API JSON, absent digest and oversize metadata all fail safely', async t => {
+test('malformed API JSON, absent digest and incorrect declared size fail safely; full large metadata is accepted', async t => {
   const invalidJSON = setup(t, fixture(), {fetch: async url => response(encode('not json'), url)}); await assert.rejects(invalidJSON.manager.inspect(REPO), code('json'));
   const f = fixture(); f.release.assets[1].digest = null; const absentDigest = setup(t, f); await assert.rejects(absentDigest.manager.inspect(REPO), code('asset'));
-  const large = fixture(); large.release.assets[1].size = 65537; const oversize = setup(t, large); await assert.rejects(oversize.manager.inspect(REPO), code('asset'));
+  const large = fixture(); large.release.assets[1].size = 65537; const oversize = setup(t, large); await assert.rejects(oversize.manager.inspect(REPO), code('size'));
+  const largeManifest=manifest('1.0.2',{description:'说明'.repeat(40000)});
+  const valid=setup(t,fixture({metadata:{manifest:largeManifest}}));
+  assert.equal((await valid.manager.inspect(REPO)).installable,true);
   assert.equal(invalidJSON.writes() + absentDigest.writes() + oversize.writes(), 0);
 });
 
@@ -259,8 +424,11 @@ test('untrusted old Polisher name or header alone never becomes manageable', asy
 
 test('installable manifest is compatible with Runtime v2 ID, name and launcher structural limits', () => {
   assert.equal(validateExtensionManifest(manifest('1.0.1', {id: 'ab'}), REPO).id, 'ab');
-  for (const patch of [{id: 'a'.repeat(81)}, {name: 'a'.repeat(81)}, {contributes: {launcher: {}}}, {contributes: {launcher: null}},
-    {contributes: {launcher: {title: 'a'.repeat(61)}}}, {contributes: {launcher: {title: 'valid', icon: 'a'.repeat(17)}}}]) assert.throws(() => validateExtensionManifest(manifest('1.0.1', patch), REPO), code('manifest'));
+  for (const patch of [{id:'a'.repeat(200)}, {name:'长'.repeat(200)}, {contributes:{launcher:{title:'长'.repeat(100),icon:'字'.repeat(32)}}}]) {
+    const value=manifest('1.0.1',patch);
+    assert.deepEqual(validateExtensionManifest(value,REPO),value);
+  }
+  for(const launcher of [{},null,{title:'valid',icon:{}}]) assert.throws(()=>validateExtensionManifest(manifest('1.0.1',{contributes:{launcher}}),REPO),code('manifest'));
 });
 
 test('lowercase Catalog repository input resolves canonical GitHub Asset URL case', async t => {
@@ -322,13 +490,13 @@ test('hanging direct package fetch times out only its attempt, then relay instal
   assert.equal((await sys.manager.listInstalled()).length, 1);
 });
 
-test('pending GitHub API metadata reaches its own deadline without any API relay', async t => {
+test('a slow GitHub metadata read uses a single request until cancelled', async t => {
   const calls = [];
   // Binary metadata assets have the existing restricted relay; JSON API queries do not.
   const manager = createExtensionPackageManager({fetch: url => {calls.push(url); return new Promise(() => {});},
     getRegistryBaseURL: () => RELAY, metadataTimeoutMs: 10});
   t.after(() => manager.dispose());
-  await assert.rejects(manager.inspect(REPO), code('timeout'));
+  const job=manager.inspect(REPO);await waitTransfer(()=>calls.length);manager.dispose();await assert.rejects(job,code('cancelled'));
   assert.deepEqual(calls, [API]);
 });
 
@@ -383,9 +551,10 @@ test('invalid Registry address is rejected without requests and mid-download add
   await assert.rejects(sys.manager.inspect(REPO), code('cancelled')); assert.equal(sys.writes(), 0);
 });
 
-test('relay timeout and teardown cancel pending byte transfers with no late installation', async t => {
+test('user cancellation and teardown stop pending byte transfers with no late installation', async t => {
   const hung = relaySetup(t, {reply: () => new Promise(() => {}), manager: {metadataTimeoutMs: 10}});
-  await assert.rejects(hung.manager.inspect(REPO), code('timeout')); assert.equal(hung.writes(), 0);
+  const ctrl=new AbortController(), inspect=hung.manager.inspect(REPO,{signal:ctrl.signal});
+  await waitTransfer(()=>hung.relayCalls.length);ctrl.abort();await assert.rejects(inspect,code('cancelled')); assert.equal(hung.writes(), 0);
   let started;
   const begin = new Promise(resolve => {started = resolve;});
   const sys = relaySetup(t, {reply: () => {started(); return new Promise(() => {});}});
@@ -467,20 +636,47 @@ test('write return alone cannot claim success when authoritative host readback s
   await assert.rejects(sys.manager.update(ID), code('host-write'));
   assert.equal((await sys.manager.listInstalled())[0].version, '1.0.1');
 });
-test('server save failure leaves displayed version old, not the newer memory version', async t => {
-  const sys = setup(t, fixture(), {manager:{readSavedScript: async () => script(), persistenceTimeoutMs:30}});
-  await assert.rejects(sys.manager.update(ID), code('persistence'));
-  const installed = (await sys.manager.listInstalled())[0];
-  assert.equal(installed.version,'1.0.1'); assert.equal(installed.memoryVersion,'1.0.2'); assert.ok(installed.persistenceError);
+test('an old disk version remains unconfirmed until cancelled, with no retry writes', async t => {
+  let calls=0, watching=0;
+  const sys = setup(t,fixture(),{manager:{readSavedScript:async()=>{calls++;return script();},watchHostSave:()=>{watching++;return ()=>watching--;}}});
+  const ctrl=new AbortController();
+  const job=sys.manager.update(ID,undefined,{signal:ctrl.signal});
+  await waitTransfer(()=>calls===2);await flushTransfer();assert.equal(watching,1);
+  const installed=(await sys.manager.listInstalled())[0];
+  assert.equal(installed.version,'1.0.1');assert.equal(installed.memoryVersion,'1.0.2');assert.ok(installed.persistenceError);
+  ctrl.abort();await assert.rejects(job,code('cancelled'));
+  assert.equal(sys.writes(),1);assert.equal(watching,0);assert.equal(sys.manager.isBusy(),false);
 });
-test('delayed durable save and runtime activation must both finish before update resolves', async t => {
-  let reads=0, running='1.0.1', sys;
-  sys=setup(t,fixture(),{manager:{readSavedScript:async()=>{reads++; if(reads<4)return script(); if(reads>=6)running='1.0.2';return sys.read()[0];},getRunningVersion:()=>running}});
-  const result=await sys.manager.update(ID);assert.ok(reads>=6);assert.equal(result.persistence,'confirmed');assert.equal(result.version,'1.0.2');assert.equal(sys.writes(),1);
+test('server read failure after write is not a successful install; a new read can recover without a second write',async t=>{
+  let calls=0,sys;sys=setup(t,fixture(),{manager:{readSavedScript:async()=>{
+    if(++calls===2) throw Object.assign(Error('503'),{code:'host-temporary'});
+    return sys.read()[0];
+  }}});
+  await assert.rejects(sys.manager.update(ID),code('host-temporary'));
+  assert.equal((await sys.manager.listInstalled())[0].persistenceState,'confirmed');assert.equal(sys.writes(),1);
 });
-test('unchanged old runtime is not update success even if content is saved', async t => {
-  const sys=setup(t,fixture(),{manager:{getRunningVersion:()=> '1.0.1',persistenceTimeoutMs:30}});
-  await assert.rejects(sys.manager.update(ID),code('persistence'));
+test('delayed durable save and runtime activation use separate events, and read settings only for saving',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  let reads=0,running='1.0.1',sys,save,activate,done=false;
+  sys=setup(t,fixture(),{manager:{
+    watchHostSave(wake){save=wake;return ()=>{save=null;};},
+    watchRuntime(id,wake){assert.equal(id,ID);activate=wake;return ()=>{activate=null;};},
+    async readSavedScript(){
+      reads++;
+      if(reads===2) {save();return script();}
+      return sys.read()[0];
+    },getRunningVersion:()=>running}});
+  const job=sys.manager.update(ID).then(r=>{done=true;return r;});
+  await waitTransfer(()=>activate);t.mock.timers.tick(180000);await flushTransfer();
+  assert.equal(done,false);assert.equal(save,null);assert.equal(reads,3);
+  running='1.0.2';activate();
+  const result=await job;assert.equal(activate,null);assert.equal(reads,3);assert.equal(result.persistence,'confirmed');assert.equal(result.version,'1.0.2');assert.equal(sys.writes(),1);
+});
+test('unchanged old runtime is not update success even if content is saved',async t=>{
+  const ctrl=new AbortController();let checks=0;
+  const sys=setup(t,fixture(),{manager:{getRunningVersion:()=>{checks++;return '1.0.1';}}});
+  const job=sys.manager.update(ID,undefined,{signal:ctrl.signal});
+  await waitTransfer(()=>checks>0);ctrl.abort();await assert.rejects(job,code('cancelled'));assert.equal(sys.writes(),1);
 });
 test('missing persistence reader blocks write before backup or mutation', async t => {
   const sys=setup(t,fixture(),{manager:{readSavedScript:undefined}});
@@ -500,7 +696,8 @@ test('same version with different saved content still reports a persistence mism
 test('new code with stale persisted name must not report update success', async t => {
   let sys;
   sys = setup(t, fixture(), {manager:{readSavedScript:async()=>({...sys.read()[0], name:script().name}), persistenceTimeoutMs:20}});
-  await assert.rejects(sys.manager.update(ID), code('persistence'));
+  const ctrl=new AbortController(); const job=sys.manager.update(ID,undefined,{signal:ctrl.signal});
+  await waitTransfer(()=>sys.writes()); await flushTransfer();ctrl.abort();await assert.rejects(job,code('cancelled'));
   const row = (await sys.manager.listInstalled())[0];
   assert.equal(row.version, '1.0.2'); assert.equal(row.name, script().name); assert.ok(row.persistenceError);
   assert.equal(sys.writes(), 1); assert.deepEqual(sys.read()[0].data, script().data);
@@ -551,17 +748,39 @@ for (const failure of ['network', 'CORS']) test('immediate direct ' + failure + 
   assert.equal(sys.relayCalls.length, 1); assert.equal(sys.writes(), 1);
 });
 
+for (const failure of ['unreachable','rate_limited','origin_denied']) test('valid direct download survives an unavailable optional relay: '+failure, async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  let finish;
+  const started = Promise.withResolvers();
+  const sys = hangingPackage(t, {
+    direct(url) {return new Promise(resolve => {
+      finish = () => resolve(response(sys.fixture.bytes, url));
+      started.resolve();
+    });},
+    reply(bytes, body, url) {
+      if (failure === 'unreachable') throw TypeError('offline');
+      return response(encode({error:{code:failure}}),url,failure==='rate_limited'?429:403);
+    },
+  });
+  const job = sys.manager.install(await sys.manager.inspect(REPO));
+  await started.promise; t.mock.timers.tick(12); await flushTransfer();
+  assert.equal(sys.relayCalls.length,1);
+  t.mock.timers.tick(181000); await flushTransfer();
+  assert.equal(sys.directSignals[0].aborted,false); assert.equal(sys.writes(),0);
+  finish();await job;assert.equal(sys.writes(),1);
+});
+
 test('fast direct package installs without contacting relay', async t => {
   const sys = relaySetup(t, {direct: (url, init, base) => base(url, init)});
   await sys.manager.install(await sys.manager.inspect(REPO));
   assert.equal(sys.relayCalls.length, 0); assert.equal(sys.writes(), 1);
 });
 
-test('direct and relay both hang: outer asset deadline aborts relay and never writes', async t => {
+test('direct and relay both hang: disposal aborts and prevents writes', async t => {
   let finishRelay;
-  const sys = hangingPackage(t, {reply: (bytes, body, url) => new Promise(resolve => {finishRelay = () => resolve(response(bytes, url));})});
+  const sys = hangingPackage(t, {manager:{relayResponseTimeoutMs:30},reply: (bytes, body, url) => new Promise(resolve => {finishRelay = () => resolve(response(bytes, url));})});
   const candidate = await sys.manager.inspect(REPO);
-  await assert.rejects(sys.manager.install(candidate), code('timeout'));
+  const job=sys.manager.install(candidate);while(!finishRelay)await new Promise(r=>setTimeout(r,1));sys.manager.dispose();await assert.rejects(job,code('cancelled'));
   assert.equal(sys.directSignals[0].aborted, true);
   assert.equal(sys.relayCalls.length, 1); assert.equal(sys.relayCalls[0].init.signal.aborted, true);
   finishRelay(); await new Promise(resolve => setImmediate(resolve));
@@ -704,34 +923,22 @@ test('relay keeps receiving for 100 seconds: crosses old 60s cap and installs on
   t.mock.timers.tick(600000); await flushTransfer(); assert.equal(sys.writes(), 1);
 });
 
-for (const empty of [false, true]) test('30s relay inactivity cancels reader, including empty chunks=' + empty, async t => {
+for (const empty of [false, true]) test('relay inactivity preserves the download, including empty chunks=' + empty, async t => {
   const sys = await controlledRelay(t);
   const job = sys.manager.install(sys.candidate);
-  const rejected = assert.rejects(job, error => error.code === 'timeout' && /未收到新数据/.test(error.message));
   await waitTransfer(sys.stream); sys.stream().enqueue(sys.fixture.bytes.slice(0, 10)); await flushTransfer();
   for (let i = 0; i < 2; i++) {
     t.mock.timers.tick(10000); await flushTransfer();
     if (empty) {sys.stream().enqueue(new Uint8Array()); await flushTransfer();}
   }
   t.mock.timers.tick(9999); await flushTransfer(); assert.equal(sys.cancelled(), false);
-  t.mock.timers.tick(1); await rejected; await flushTransfer();
-  assert.equal(sys.cancelled(), true); assert.equal(sys.relaySignal().aborted, true);
-  assert.equal(sys.writes(), 0); assert.equal(sys.manager.isBusy(), false);
+  t.mock.timers.tick(180000);await flushTransfer();
+  assert.equal(sys.relaySignal().aborted,false);assert.equal(sys.writes(),0);
+  sys.stream().enqueue(sys.fixture.bytes.slice(10));sys.stream().close();await job;
+  assert.equal(sys.writes(),1);assert.equal(sys.manager.isBusy(),false);
 });
 
-test('continuous trickle cannot renew the ten-minute final cap', async t => {
-  const sys = await controlledRelay(t);
-  const job = sys.manager.install(sys.candidate);
-  const rejected = assert.rejects(job, error => error.code === 'timeout' && /总时限/.test(error.message));
-  await waitTransfer(sys.stream);
-  for (let i = 0; i < 29; i++) {
-    t.mock.timers.tick(20000); await waitTransfer(sys.stream); sys.stream().enqueue(sys.fixture.bytes.slice(i, i + 1)); await flushTransfer();
-  }
-  t.mock.timers.tick(20000); await rejected; await flushTransfer();
-  assert.equal(sys.cancelled(), true); assert.equal(sys.relaySignal().aborted, true); assert.equal(sys.writes(), 0);
-});
-
-test('relay response deadline remains 60s and late response cannot install', async t => {
+test('slow relay headers install exactly once', async t => {
   let finish;
   const sys = relaySetup(t, {manager: {assetTimeoutMs: undefined},
     direct(url, init, base) {if (url.endsWith('/302')) return base(url, init); throw TypeError('fixture CORS');},
@@ -739,9 +946,9 @@ test('relay response deadline remains 60s and late response cannot install', asy
   const candidate = await sys.manager.inspect(REPO);
   t.mock.timers.enable({apis: ['setTimeout']});
   const job = sys.manager.install(candidate);
-  const rejected = assert.rejects(job, error => error.code === 'timeout' && /响应超时/.test(error.message));
-  await waitTransfer(()=>finish); t.mock.timers.tick(60000); await rejected;
-  finish(); await flushTransfer(); assert.equal(sys.writes(), 0); assert.equal(sys.relayCalls[0].init.signal.aborted, true);
+  await waitTransfer(()=>finish); t.mock.timers.tick(180000); await flushTransfer();
+  assert.equal(sys.writes(),0);assert.equal(sys.relayCalls[0].init.signal.aborted,false);
+  finish();await job;assert.equal(sys.writes(),1);
 });
 
 for (const kind of ['cancel', 'dispose']) test(kind + ' after relay body progress aborts retained fetch signal and reader', async t => {
@@ -755,7 +962,7 @@ for (const kind of ['cancel', 'dispose']) test(kind + ' after relay body progres
   t.mock.timers.tick(600000); await flushTransfer(); assert.equal(sys.writes(), 0);
 });
 
-test('direct body trickle still switches after five seconds, then relay completes', async t => {
+test('stalled direct body falls back after five seconds without bytes, not during prior progress', async t => {
   let directStream, directCancelled = false;
   const sys = relaySetup(t, {manager: {assetTimeoutMs: undefined}, direct(url, init, base) {
     if (url.endsWith('/302')) return base(url, init);
@@ -765,18 +972,31 @@ test('direct body trickle still switches after five seconds, then relay complete
   t.mock.timers.enable({apis: ['setTimeout']});
   const job = sys.manager.install(candidate); await waitTransfer(()=>directStream);
   for (let i = 0; i < 4; i++) {t.mock.timers.tick(1000); directStream.enqueue(sys.fixture.bytes.slice(i, i + 1)); await flushTransfer();}
-  t.mock.timers.tick(1000); await job;
+  t.mock.timers.tick(4000); await flushTransfer();
+  directStream.enqueue(new Uint8Array()); await flushTransfer();
+  t.mock.timers.tick(999); await flushTransfer();
+  assert.equal(directCancelled,false); assert.equal(sys.relayCalls.length,0);
+  t.mock.timers.tick(1); await job;
   assert.equal(directCancelled, true); assert.equal(sys.relayCalls.length, 1); assert.equal(sys.writes(), 1);
 });
 
-test('hung package digest has a separate 15s deadline after all relay bytes arrive', async t => {
- const f=fixture();
- const sys=await controlledRelay(t,{crypto:{subtle:{digest:(algorithm,bytes)=>bytes.byteLength===f.bytes.length
-  ? new Promise(()=>{}) : webcrypto.subtle.digest(algorithm,bytes)}}});
- const job=sys.manager.install(sys.candidate);
- const rejected=assert.rejects(job,error=>error.code==='timeout'&&/校验超时/.test(error.message));
- await waitTransfer(sys.stream);sys.stream().enqueue(sys.fixture.bytes);sys.stream().close();await flushTransfer();
- t.mock.timers.tick(15000);await rejected;assert.equal(sys.writes(),0);assert.equal(sys.manager.isBusy(),false);
+for (const cancel of [false, true]) test('slow package digest retains integrity and respects cancellation=' + cancel, async t => {
+  const f=fixture(), controller=new AbortController();
+  let finish;
+  const sys=await controlledRelay(t,{crypto:{subtle:{digest:(algorithm,bytes)=>{
+    if (bytes.byteLength !== f.bytes.length || finish) return webcrypto.subtle.digest(algorithm,bytes);
+    return new Promise(resolve => {finish=()=>resolve(webcrypto.subtle.digest(algorithm,bytes));});
+  }}}});
+  const job=sys.manager.install(sys.candidate,{signal:controller.signal});
+  await waitTransfer(sys.stream);sys.stream().enqueue(sys.fixture.bytes);sys.stream().close();
+  await waitTransfer(()=>finish);t.mock.timers.tick(120000);await flushTransfer();
+  assert.equal(sys.writes(),0);
+  if(cancel){
+    const done=assert.rejects(job,code('cancelled'));controller.abort();await done;
+    finish();await flushTransfer();assert.equal(sys.writes(),0);
+  }else{
+    finish();await job;assert.equal(sys.writes(),1);
+  }
 });
 
 test('missing saved script is pending, while malformed saved identity is an error',async t=>{
@@ -792,3 +1012,163 @@ test('cancelling initial inspection aborts the real query and ignores a late res
  const rejected=assert.rejects(job,code('cancelled'));await waitTransfer(()=>signal);controller.abort();await rejected;
  assert.equal(signal.aborted,true);finish();await flushTransfer();assert.equal(sys.writes(),0);
 });
+
+test('install persistence confirmation waits for the exact written script without altering the write or its identity', async t => {
+  let read = () => null;
+  const sys = setup(t, fixture(), {trees:[], manager:{readSavedScript: async id => read(id)}});
+  const candidate = await sys.manager.inspect(REPO);
+  const installed = await sys.manager.install(candidate);
+  assert.equal(installed.persistence, 'unconfirmed');
+  assert.equal(sys.writes(), 1);
+  let confirmed = false;
+  const confirmation = sys.manager.confirmInstallation(installed).then(result => {confirmed = true; return result;});
+  await new Promise(resolve => setTimeout(resolve, 8));
+  assert.equal(confirmed, false);
+  read = id => sys.read().find(script => script.id === id);
+  assert.equal((await confirmation).persistence, 'confirmed');
+  assert.equal(sys.writes(), 1);
+  assert.equal(sys.read()[0].id, installed.instanceId);
+});
+
+test('install readback rejects a different version and leaves the host write in place for recovery', async t => {
+  const sys = setup(t, fixture(), {trees:[], manager:{readSavedScript: async id => script('1.0.1',{id})}});
+  const installed = await sys.manager.install(await sys.manager.inspect(REPO));
+  await assert.rejects(() => sys.manager.confirmInstallation(installed), code('changed'));
+  assert.equal(sys.writes(), 1);
+  assert.equal(sys.read()[0].id, installed.instanceId);
+});
+
+for (const registry of ['', 'https://relay.example']) test('steady direct package bytes complete past five seconds with Registry='+Boolean(registry), async t=>{
+  const f=fixture(),received=[];
+  let sys,stream,cancelled=false,relayCalls=0;
+  sys=setup(t,f,{trees:[],manager:{assetTimeoutMs:undefined,getRegistryBaseURL:()=>registry},fetch:(url,init)=>{
+    if(url.endsWith('/api/packages/github/asset')){relayCalls++;throw Error('steady direct must not contact Registry');}
+    if(url===API+'/releases/assets/301')return response(new ReadableStream({
+      start(controller){stream=controller;},cancel(){cancelled=true;},
+    }),url);
+    return sys.baseRequest(url,init);
+  }});
+  const candidate=await sys.manager.inspect(REPO);
+  t.mock.timers.enable({apis:['setTimeout']});
+  let failure;
+  const job=sys.manager.install(candidate,{onProgress(_phase,detail){if(detail)received.push(detail.receivedBytes);}});
+  void job.catch(error=>{failure=error;});
+  await waitTransfer(()=>stream);
+  let offset=0;
+  const total=f.bytes.length;
+  for(const end of [50,100,150,200,250,total]){
+    t.mock.timers.tick(registry ? 1000 : 90000);await flushTransfer();
+    assert.equal(failure,undefined);
+    assert.equal(cancelled,false);
+    stream.enqueue(f.bytes.slice(offset,end));offset=end;
+    await flushTransfer();
+  }
+  stream.close();
+  const result=await job;
+  assert.equal(received.at(-1),total);
+  assert.equal(relayCalls,0);
+  assert.equal(sys.writes(),1);
+  assert.equal((await sys.manager.confirmInstallation(result)).persistence,'confirmed');
+  assert.equal(sys.read()[0].content,f.packageScript.content);
+});
+
+test('steady direct package bytes complete past the former 600 second outer deadline', async t=>{
+  const f=fixture();
+  let sys,stream,cancelled=false;
+  sys=setup(t,f,{trees:[],manager:{assetTimeoutMs:undefined},fetch:(url,init)=>{
+    if(url===API+'/releases/assets/301')return response(new ReadableStream({
+      start(controller){stream=controller;},cancel(){cancelled=true;},
+    }),url);
+    return sys.baseRequest(url,init);
+  }});
+  const candidate=await sys.manager.inspect(REPO);
+  t.mock.timers.enable({apis:['setTimeout']});
+  let failure;
+  const job=sys.manager.install(candidate);
+  void job.catch(error=>{failure=error;});
+  await waitTransfer(()=>stream);
+  const chunks=151;
+  for (let i=0;i<chunks;i++){
+    t.mock.timers.tick(4000);await flushTransfer();
+    assert.equal(failure,undefined);
+    assert.equal(cancelled,false);
+    const end=i===chunks-1?f.bytes.length:i+1;
+    stream.enqueue(f.bytes.slice(i,end));await flushTransfer();
+  }
+  stream.close();await job;assert.equal(sys.writes(),1);
+});
+
+test('steady Registry bytes complete past the former 600 second outer deadline', async t=>{
+  const sys=await controlledRelay(t);
+  let failure;
+  const job=sys.manager.install(sys.candidate);
+  void job.catch(error=>{failure=error;});
+  await waitTransfer(sys.stream);
+  for (let i=0;i<31;i++){
+    t.mock.timers.tick(20000);await flushTransfer();
+    assert.equal(failure,undefined);
+    assert.equal(sys.cancelled(),false);
+    sys.stream().enqueue(sys.fixture.bytes.slice(i,i===30?sys.fixture.bytes.length:i+1));await flushTransfer();
+  }
+  sys.stream().close();await job;assert.equal(sys.writes(),1);
+});
+
+for(const end of ['cancel','too-large']) test('direct package reader stops after real progress on '+end,async t=>{
+  const f=fixture(), controller=new AbortController();
+  let sys,stream,requestSignal,cancelled=false,relayCalls=0;
+  sys=setup(t,f,{trees:[],manager:{getRegistryBaseURL:()=>'https://relay.example'},fetch:(url,init)=>{
+    if(url.endsWith('/api/packages/github/asset')){relayCalls++;throw Error('unexpected Registry request');}
+    if(url===API+'/releases/assets/301'){
+      requestSignal=init.signal;
+      return response(new ReadableStream({start(c){stream=c;},cancel(){cancelled=true;}}),url);
+    }
+    return sys.baseRequest(url,init);
+  }});
+  const candidate=await sys.manager.inspect(REPO);
+  const job=sys.manager.install(candidate,{signal:controller.signal});
+  const stopped=assert.rejects(job,error=>end==='cancel'?(error.code==='cancelled'||error.name==='AbortError'):error.code==='size');
+  await waitTransfer(()=>stream);
+  stream.enqueue(f.bytes.slice(0,10)); await flushTransfer();
+  if(end==='cancel')controller.abort();
+  else stream.enqueue(f.bytes);
+  await stopped;await flushTransfer();
+  assert.equal(cancelled,true);
+  assert.equal(requestSignal.aborted,end==='cancel');
+  assert.equal(relayCalls,0);assert.equal(sys.writes(),0);assert.equal(sys.manager.isBusy(),false);
+});
+
+for (const operation of ['install', 'update', 'already saved', 'missed event', 'cancel']) {
+  test('deferred native settings · '+operation+' confirms once after the write, never on the old disk snapshot',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    let revision=0, watch, reads=0, sys, disk=null;
+    const manager={
+      getHostSaveRevision:()=>revision,
+      watchHostSave(notify){watch=notify;return()=>{watch=null;};},
+      async readSavedScript(){reads++;return disk;},
+    };
+    const ctrl=new AbortController();
+    if(operation==='update')disk=script();
+    sys=setup(t,fixture(),{trees:disk?[disk]:[],manager});
+    const initial=operation==='update'?1:0;
+    let job;
+    if(initial) job=sys.manager.update(ID,undefined,{signal:ctrl.signal});
+    else {
+      const result=await sys.manager.install(await sys.manager.inspect(REPO));
+      if(operation==='already saved'){revision++;disk=sys.read()[0];}
+      job=sys.manager.confirmInstallation(result,{signal:ctrl.signal});
+    }
+    if(operation!=='already saved'){
+      await waitTransfer(()=>watch);
+      assert.equal(reads,initial,'no full settings read while a native save is still queued');
+      if(operation==='cancel'){
+        ctrl.abort();await assert.rejects(job,code('cancelled'));assert.equal(reads,initial);
+        assert.equal(watch,null);return;
+      }
+      disk=sys.read()[0];
+      if(operation==='missed event')t.mock.timers.tick(120000);
+      else {revision++;watch();}
+    }
+    assert.equal((await job).persistence,'confirmed');
+    assert.equal(watch,null);assert.equal(reads,initial+1);assert.equal(sys.writes(),1);
+  });
+}

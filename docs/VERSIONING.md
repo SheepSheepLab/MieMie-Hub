@@ -10,11 +10,14 @@ Git Tag 使用 `v<version>`。GitHub 的 **Pre-release 是发布状态**，不�
 
 产品版本在 `package.json`、Build Identity、Runtime、UI 和 Update Metadata 的 `version` 字段中保持相同的 `MAJOR.MINOR.PATCH`。只有 Git Tag 及明确指向它的 `tag` 字段、发布 URL 使用 `v` 前缀。例如产品版本 `0.9.0` 对应 Tag `v0.9.0`、Release Title `MieMie Hub 0.9.0` 和附件名 `MieMie-Hub-0.9.0.json`；命名规则与发布状态分别维护。发布状态与附件以 [GitHub Releases](https://github.com/SheepSheepLab/MieMie-Hub/releases) 为准。
 
+当前官方发布基线为 `1.1.1`（`v1.1.1`）。本工作区从该发布基线构建 `2027.1.0` 本地候选，版本随候选产物生成。
+
 协议版本与产品 SemVer 分别维护：
 
 | 字段 | 当前值／规则 |
 | --- | --- |
-| Hub 产品版本 | 1.1.1 |
+| Hub 官方发布基线 | 1.1.1 |
+| Hub 本地候选产品版本 | 2027.1.0 |
 | Extension API | 2，Runtime 契约 |
 | Manifest schemaVersion | 1，apiVersion 单独声明 |
 | Managed Package / Machine Metadata Schema | 1，机器安装契约 |

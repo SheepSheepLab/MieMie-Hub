@@ -1,7 +1,16 @@
 import {openInstalledDetails} from './fixtures/installed-details.js';
 import {readFileSync} from 'node:fs';
+import {createNotificationCenter} from '../src/notification-center.js';
+import {createExtensionPackageManager} from '../src/extension-packages.js';
+import {createHubSavedScriptReader} from '../src/hub-self-update.js';
 import test from 'node:test';import assert from 'node:assert/strict';import {JSDOM} from 'jsdom';import {createExtensionCenter} from '../src/extension-center.js';
 const tick=()=>new Promise(r=>setImmediate(r));
+function enterDiscover(f,value){
+ const input=f.body.querySelector('.mm-catalog-search input');
+ input.value=value;
+ input.dispatchEvent(new f.host.Event('input',{bubbles:true}));
+ return input;
+}
 function openCatalogDetails(f,id){
  f.host.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
  f.host.HTMLDialogElement.prototype.close=function(){this.open=false;};
@@ -10,23 +19,62 @@ function openCatalogDetails(f,id){
 }
 const github={id:'dev-github',name:'Development Fixture <script>',description:'Test Data',author:'Fixture Author',sourceType:'github',sourceUrl:'https://github.com/example/extension',submitter:{displayName:'Development Submitter',avatarUrl:null},github:{compatibility:'installable',manifest:{id:'fixture.package'}},status:'listed',moderation:'visible'};
 const discord={...github,id:'dev-discord',sourceType:'discord',sourceUrl:'https://discord.com/channels/111111111111111111/222222222222222222',github:null};
-function fixture(t,{identity=null,request,defaultBase='',storedBase='https://registry.example',nativeEntries,exportDiagnostics,configureHost}={}){
+function fixture(t,{identity=null,request,defaultBase='',storedBase='https://registry.example',nativeEntries,exportDiagnostics,configureHost,notificationCenter}={}){
  const dom=new JSDOM('<header id="account"></header><div id="body"></div>',{url:'https://tavern.example'}),host=dom.window,body=host.document.querySelector('#body');if(storedBase!==null)host.localStorage.setItem('miemie_registry_url_v1',storedBase);
  const calls=[],listeners=new Set();const notify=()=>{for(const listener of listeners)listener(who);};let base=defaultBase,who=identity,records=[{manifest:{id:'fixture.background',name:'Background Development Fixture',version:'1.0.0'},enabled:true,launcherAvailable:false,state:'enabled'}];
  const registry={setBase(v){if(base!==v){base=v;notify();}},getBase:()=>base,getDefaultBase:()=>defaultBase,getIdentity:()=>who,subscribe(listener){listeners.add(listener);return()=>listeners.delete(listener);},setIdentity(value){who=value;notify();},async login(){who={profile:{displayName:'Development Submitter'}};notify();},async logout(){who=null;notify();},dispose(){calls.push('registry.dispose');},async api(path,options){calls.push({path,options});if(request)return request(path,options);if(path.startsWith('/api/catalog'))return {items:[github,discord],hasMore:false};if(path.startsWith('/api/github/preview'))return {compatibility:'installable'};if(path==='/api/submissions'&&!options?.method)return {items:[github]};return {ok:true};}};
  const runtime={list:()=>records,get:id=>records.find(x=>x.manifest.id===id),open:async id=>{calls.push('open:'+id);return {ok:true};},disable:async id=>{records.find(x=>x.manifest.id===id).enabled=false;},enable:async id=>{records.find(x=>x.manifest.id===id).enabled=true;},uninstall:async id=>{records=records.filter(x=>x.manifest.id!==id);}};
  const packages={exportDiagnostics,async listInstalled(){return [];},async inspect(url){calls.push('inspect:'+url);return {installable:true,id:'fixture.package',manifest:{name:'Development Fixture'},version:'1.0.1'};},async install(candidate){calls.push('install:'+candidate.id);},dispose(){calls.push('packages.dispose');}};
+ host.HTMLDialogElement.prototype.showModal??=function(){this.open=true;};
+ host.HTMLDialogElement.prototype.close??=function(){this.open=false;};
  configureHost?.(host);
- const account=host.document.querySelector('#account');const center=createExtensionCenter({host,body,accountContainer:account,runtime,nativeEntries,sources:{list:()=>[],register:async()=>{}},packages,registry});
+ const account=host.document.querySelector('#account');
+ if(notificationCenter)Object.defineProperty(host.document,'hidden',{value:false,configurable:true});
+ const notifications=notificationCenter?.registerSource({id:'miemie.hub',label:'MieMie Hub'});
+ const center=createExtensionCenter({host,body,notifications,accountContainer:account,runtime,nativeEntries,sources:{list:()=>[],register:async()=>{}},packages,registry,
+  watchHostSave(listener){host.addEventListener('settings_updated',listener);return()=>host.removeEventListener('settings_updated',listener);}});
  t.after(()=>{center.dispose();dom.window.close();});
  async function click(text){const b=[...host.document.querySelectorAll('button')].find(x=>x.textContent===text);assert.ok(b,text);b.click();await tick();await tick();}
- return {host,body,account,center,calls,click,runtime,registry,packages};
+ async function hostSaved(){host.dispatchEvent(new host.Event('settings_updated'));await tick();}
+ return {host,body,account,center,calls,click,runtime,registry,packages,hostSaved};
 }
 test('discover keeps ordinary-user actions even for owner; source paths and install capability remain distinct',async t=>{const f=fixture(t,{identity:{profile:{displayName:'Development Submitter'}}});await f.center.activate('discover');assert.equal(f.body.querySelector('script'),null);assert.match(f.body.textContent,/Fixture Author/);assert.doesNotMatch(f.body.textContent,/Development Submitter/);assert.equal([...f.body.querySelectorAll('button')].some(b=>/编辑|下架/.test(b.textContent)),false);assert.equal(f.body.querySelector('[data-catalog-id="dev-discord"] a').href,discord.sourceUrl);assert.equal(f.body.querySelector('[data-catalog-id="dev-discord"] [data-package-install]'),null);await f.click('安装');assert.ok(f.calls.includes('inspect:'+github.sourceUrl));assert.ok(f.calls.includes('install:fixture.package'));assert.equal(f.center.getActive(),'installed');});
 test('Registry offline is isolated from installed background lifecycle and Core-facing local UI',async t=>{const f=fixture(t,{request:()=>{throw Error('offline');}});await f.center.activate('discover');assert.match(f.body.textContent,/扩展目录无法连接/);await f.center.activate('installed');assert.match(f.body.textContent,/Background Development Fixture/);openInstalledDetails(f.host,'fixture.background');assert.equal([...f.body.querySelectorAll('button')].some(b=>b.textContent==='打开'),false);await f.click('停用');assert.equal(f.runtime.list()[0].enabled,false);await f.click('启用');assert.equal(f.runtime.list()[0].enabled,true);await f.click('Runtime 注销');assert.equal(f.runtime.list().length,0);});
 test('mine login and editing controls stay separate; admin-hidden records cannot claim relisting',async t=>{const f=fixture(t,{request:path=>path.startsWith('/api/github/preview')?{compatibility:'installable'}:{items:[{...github,moderation:'hidden',moderationReason:'Development moderation fixture'}]}});await f.center.activate('mine');assert.match(f.body.textContent,/使用右上角 Discord 登录入口后/);await f.click('Discord 登录');await f.click('授权窗口登录');assert.ok([...f.body.querySelectorAll('button')].some(x=>x.textContent==='编辑'));assert.equal([...f.body.querySelectorAll('button')].some(x=>x.textContent==='下架'||x.textContent==='重新上架'),false);assert.match(f.body.textContent,/hidden/);assert.equal([...f.body.querySelectorAll('button')].some(x=>x.textContent==='管理员管理'),false);await f.click('编辑');await f.click('读取 GitHub 资料');const input=f.body.querySelector('[name="name"]');input.value='New fixture name';const form=f.body.querySelector('form');if(form.querySelector('[name=sourceType]').value==='github'&&form.querySelector('[name=type]').value==='tavern_extension')await f.click('读取 GitHub 资料');form.dispatchEvent(new f.host.Event('submit',{bubbles:true,cancelable:true}));await tick();assert.ok(f.calls.some(x=>x.path==='/api/submissions/dev-github'&&x.options.method==='PATCH'&&x.options.body.name==='New fixture name'));});
 test('slow mine response cannot replace an open submission form',async t=>{let resolve;const f=fixture(t,{identity:{profile:{displayName:'Development Submitter'}},request:()=>new Promise(r=>{resolve=r;})});const pending=f.center.activate('mine');await tick();await f.click('提交扩展');resolve({items:[github]});await pending;assert.ok(f.body.querySelector('[data-submission-form]'));assert.equal(f.body.querySelectorAll('article').length,0);});
 test('Catalog pagination/search use optional authorized API and late previous tab results are discarded',async t=>{let resolve;const f=fixture(t,{request:()=>new Promise(r=>{resolve=r;})});const pending=f.center.activate('discover');await tick();await f.center.activate('installed');resolve({items:[github],hasMore:true});await pending;assert.equal(f.body.querySelector('[data-catalog-id]'),null);assert.match(f.body.textContent,/Background Development Fixture/);assert.ok(f.calls[0].path.startsWith('/api/catalog?page=1&pageSize=12'));});
+
+test('Installed tab, switching sections, and reopening use the host tree until the user checks the save',async t=>{
+ const f=fixture(t,{defaultBase:''});
+ const id='fixture.local';
+ const identity={schemaVersion:1,productId:id,version:'2.3.4',scriptId:'original',repository:github.sourceUrl};
+ const script={type:'script',enabled:true,id:'installed',name:'My Installed Extension',info:'',button:{enabled:false,buttons:[]},data:{},export_with:{data:false,button:true},
+  content:'// MieMie-Extension-Build: '+JSON.stringify(identity)+'\nconsole.log("fixture");'};
+ const largeUnrelated={...script,id:'unrelated',content:'/*'+'x'.repeat(42_000_000)+'*/',enabled:false};
+ const reply=JSON.stringify({settings:JSON.stringify({extension_settings:{tavern_helper:{script:{scripts:[script,largeUnrelated]}}}})});
+ const transfers=[];
+ const read=createHubSavedScriptReader({origin:f.host.location.origin,getRequestHeaders:()=>({}),
+  fetch:async(url)=>{transfers.push({url,bytes:Buffer.byteLength(reply)});return new Response(reply);}});
+ const manager=createExtensionPackageManager({getScriptTrees:()=>[script,largeUnrelated],readSavedScript:read,readSavedScripts:read.readMany});
+ t.after(()=>manager.dispose());
+ f.packages.listInstalled=manager.listInstalled;
+ await f.center.activate('installed');
+ await f.center.activate('discover');
+ await f.center.activate('installed');
+ f.center.leave();
+ await f.center.activate('installed');
+ assert.deepEqual(transfers,[]);
+ const dialog=openInstalledDetails(f.host,id);
+ assert.match(dialog.textContent,/My Installed Extension/);
+ assert.match(dialog.textContent,/2\.3\.4/);
+ assert.equal(dialog.querySelector('a[href]').href,github.sourceUrl);
+ await f.click('核验保存');
+ assert.deepEqual(transfers,[{url:'https://tavern.example/api/settings/get',bytes:Buffer.byteLength(reply)}]);
+ assert.match(dialog.textContent,/上次核验的保存版本：2\.3\.4/);
+ f.center.leave();
+ await f.center.activate('installed');
+ assert.equal(transfers.length,1);
+});
 
 test('returning to Discover reuses only a recent public page; explicit search rereads it',async t=>{
  const f=fixture(t,{request:()=>({items:[{...github,visibility:'public'}]})});
@@ -84,7 +132,7 @@ test('an open public preview restores focus to the freshly verified Catalog row'
 });
 
 test('Catalog requires active submission; opening discover never seeds Polisher or submits a repository',async t=>{
- const f=fixture(t,{request:()=>({items:[]})});await f.center.activate('discover');assert.equal(f.body.querySelector('[aria-label="GitHub Repository URL"]').value,'');assert.equal(f.body.querySelector('[data-catalog-id]'),null);assert.doesNotMatch(f.body.textContent,/Polisher|SheepSheepLab/);assert.ok(f.calls.every(call=>call.path?.startsWith('/api/catalog')));assert.equal(f.calls[0].options.authenticated,'optional');
+ const f=fixture(t,{request:()=>({items:[]})});await f.center.activate('discover');assert.equal(f.body.querySelector('[aria-label="搜索扩展"]').value,'');assert.equal(f.body.querySelector('[data-catalog-id]'),null);assert.doesNotMatch(f.body.textContent,/Polisher|SheepSheepLab/);assert.ok(f.calls.every(call=>call.path?.startsWith('/api/catalog')));assert.equal(f.calls[0].options.authenticated,'optional');
 });
 test('official default supports discovery and Discord login without address controls in any center tab',async t=>{
  const f=fixture(t,{defaultBase:'https://official-registry.example',storedBase:null});
@@ -240,9 +288,10 @@ test('installed UI shows persisted version and preserved name; failed update can
  const f=fixture(t);let saved='1.0.0';
  f.packages.listInstalled=async()=>[{id:'fixture.background',name:'Original Name 0.9.0',version:saved,memoryVersion:'1.0.1',enabled:true,repoUrl:'https://github.com/example/extension',persistenceError:'服务器仍保存旧内容'}];
  f.packages.check=async()=>({available:true,version:'1.0.1'});
- f.packages.update=async()=>{throw Error('保存尚未确认');};
+ f.packages.update=async(_,__,{onProgress})=>{onProgress('confirming');throw Object.assign(Error('unsafe upstream description'),{code:'persistence'});};
  await f.center.activate('installed');await f.click('检查更新');await f.click('更新');
- assert.match(f.body.querySelector('[role="status"]').textContent,/保存尚未确认/);
+ assert.match(f.body.querySelector('[role="status"]').textContent,/保存核验待确认.*已安装/);
+ assert.doesNotMatch(f.body.querySelector('[role="status"]').textContent,/unsafe/);
  assert.doesNotMatch(f.body.querySelector('[role="status"]').textContent,/更新完成/);
  assert.equal(f.body.querySelector('[data-update-complete]'),null);
  assert.match(f.body.querySelector('article small').textContent,/1.0.0/);
@@ -591,15 +640,75 @@ test('failed Catalog install restores buttons and shows failure without a succes
  const f=fixture(t);let fail;
  f.packages.install=()=>new Promise((resolve,reject)=>{fail=reject;});
  await f.center.activate('discover');const button=f.body.querySelector('[data-action="dev-github:install"]');button.click();await tick();
- assert.equal(button.disabled,true);fail(Error('GitHub 请求超时，未完成安装。'));await tick();await tick();
- assert.match(f.body.querySelector('[role="status"]').textContent,/GitHub 请求超时/);assert.equal(button.disabled,false);assert.equal(f.center.getActive(),'discover');
+ assert.equal(button.disabled,true);fail(Object.assign(Error('https://private.example.invalid/path'),{code:'http',httpStatus:500}));await tick();await tick();
+ assert.match(f.body.querySelector('[role="status"]').textContent,/GitHub 服务返回错误.*HTTP 500.*本次操作尚未写入/);
+ assert.doesNotMatch(f.body.querySelector('[role="status"]').textContent,/private/);assert.equal(button.disabled,false);assert.equal(f.center.getActive(),'discover');
 });
 
+test('one Discover field previews only on request, keeps filters and returns without catalog reads',async t=>{
+ const f=fixture(t);await f.center.activate('discover');
+ assert.equal(f.body.querySelectorAll('input').length,1);
+ assert.doesNotMatch(f.body.textContent,/从作者 GitHub 查看安装兼容性/);
+ const row=f.body.querySelector('[data-catalog-id]'),filter=f.body.querySelector('select'),form=f.body.querySelector('.mm-catalog-search');
+ const button=form.querySelector('button');filter.value='discord';
+ const input=enterDiscover(f,' '+github.sourceUrl+'.git ');
+ assert.equal(button.textContent,'预览');assert.equal(f.calls.length,1);
+ await f.click('预览');
+ assert.deepEqual(f.calls.slice(1),['inspect:'+github.sourceUrl]);
+ const dialog=f.body.querySelector('dialog[open]');
+ assert.equal(dialog.querySelector('[data-package-preview] a').href,github.sourceUrl);
+ assert.match(dialog.textContent,/安装会运行作者的代码/);
+ assert.equal(f.center.back(),true);assert(!dialog.isConnected);
+ assert.equal(f.host.document.activeElement,button);assert.equal(filter.value,'discord');
+ assert(row.isConnected);assert.equal(input.value,' '+github.sourceUrl+'.git ');assert.equal(f.calls.length,2);
+ enterDiscover(f,'GitHub');assert.equal(button.textContent,'搜索');await f.click('搜索');
+ const params=new URL(f.calls.at(-1).path,'https://registry.example').searchParams;
+ assert.equal(params.get('q'),'GitHub');assert.equal(params.get('source'),'discord');
+ await f.center.locatePackage({repository:github.sourceUrl});
+ assert.equal(f.body.querySelector('.mm-catalog-search input').value,github.sourceUrl);
+ assert.equal(f.body.querySelector('.mm-catalog-search button').textContent,'预览');
+ assert.equal(f.calls.filter(x=>String(x).startsWith('inspect:')).length,1);
+});
+test('credentials and malformed repository links are local, and preview works with no directory',async t=>{
+ const f=fixture(t,{storedBase:null});await f.center.activate('discover');
+ for(const value of ['https://name:secret@github.com/u/r','https://github.com/u/r?token=secret','https://github.com/u','https://github.com/u/r/releases','git@github.com:u/r']){
+   enterDiscover(f,value);await f.click('预览');
+   assert.equal(f.body.querySelector('.mm-catalog-feedback').hidden,false);
+   assert.doesNotMatch(f.body.textContent,/secret/);assert.deepEqual(f.calls,[]);
+ }
+ f.packages.inspect=async url=>({repoUrl:url,installable:false,reason:'没有兼容的发行包'});
+ enterDiscover(f,github.sourceUrl);await f.click('预览');
+ const dialog=f.body.querySelector('dialog[open]');
+ assert.match(dialog.textContent,/没有兼容的发行包/);assert.equal(dialog.querySelector('[data-package-install]'),null);
+ assert.equal(dialog.querySelector('a').href,github.sourceUrl);
+});
+test('changing search, opening a different detail or switching tabs supersedes pending GitHub previews',async t=>{
+ const f=fixture(t);let request,resolve,count=0;
+ f.packages.inspect=async(url,{signal})=>{request=signal;count++;return new Promise(r=>resolve=r);};
+ await f.center.activate('discover');
+ for(const action of ['search','other','installed']){
+   enterDiscover(f,github.sourceUrl);
+   const btn=f.body.querySelector('[data-action="github:preview"]'),before=count;
+   btn.click();btn.click();await tick();assert.equal(count,before+1);assert(btn.disabled);
+   const finish=resolve;
+   if(action==='search'){enterDiscover(f,'普通搜索');assert(!btn.disabled);await f.click('搜索');}
+   else if(action==='other')openCatalogDetails(f,github.id);
+   else await f.center.activate('installed');
+   assert(request.aborted);
+   finish({installable:true,manifest:{name:'已过期'}});await tick();
+   assert.equal(f.body.querySelector('[data-package-preview]'),null);
+   if(action==='other'){assert(f.body.querySelector('dialog[open]'));f.center.back();}
+ }
+ assert.doesNotMatch(f.body.textContent,/安装与卸载说明|已识别的全局 Package|仅移除运行实例/);
+ const dialog=openInstalledDetails(f.host,'fixture.background');
+ const button=dialog.querySelector('[data-action$=":uninstall"]');
+ assert.match(f.host.document.getElementById(button.getAttribute('aria-describedby')).textContent,/保留原始脚本/);
+});
 test('manual GitHub preview shares install progress and duplicate-click protection', async t => {
  const f=fixture(t);let finish;
  f.packages.install=(candidate,{onProgress})=>{onProgress('downloading');return new Promise(resolve=>{finish=resolve;});};
- await f.center.activate('discover');f.body.querySelector('[aria-label="GitHub Repository URL"]').value=github.sourceUrl;
- await f.click('预览项目');const button=f.body.querySelector('[data-action="package:install"]');button.click();await tick();
+ await f.center.activate('discover');enterDiscover(f,github.sourceUrl);
+ await f.click('预览');const button=f.body.querySelector('[data-action="package:install"]');button.click();await tick();
  assert.match(f.body.querySelector('[role="status"]').textContent,/正在下载/);assert.equal(button.disabled,true);
  assert.equal(f.body.querySelector('[data-action="dev-github:install"]').disabled,true);
  finish();await tick();await tick();assert.equal(f.center.getActive(),'installed');
@@ -673,9 +782,11 @@ test('rate-limit failure hides pending progress and keeps retry time instead of 
  const f=fixture(t);let fail,progress;
  f.packages.install=(_candidate,{onProgress})=>{progress=onProgress;onProgress('relaying');return new Promise((_,reject)=>{fail=reject;});};
  await f.center.activate('discover');await f.click('安装');
- fail(Error('GitHub 匿名访问额度暂时用完，请在 05:20:16 后重试；本地扩展未被修改。'));await tick();await tick();
+ const retryAt=Date.now()+60_000;
+ fail(Object.assign(Error('raw upstream response'),{code:'github_rate_limited',retryAt,httpStatus:429}));await tick();await tick();
  const panel=f.body.querySelector('[data-install-progress]');assert.equal(panel.hidden,true);
- assert.match(f.body.querySelector('[role="status"]').textContent,/05:20:16/);
+ assert.ok(f.body.querySelector('[role="status"]').textContent.includes(new Date(retryAt).toLocaleTimeString()));
+ assert.match(f.body.querySelector('[role="status"]').textContent,/HTTP 429/);
  progress('downloading',{receivedBytes:100,totalBytes:100});assert.equal(panel.hidden,true);
  assert.doesNotMatch(f.body.querySelector('[role="status"]').textContent,/已安装/);
 });
@@ -765,29 +876,34 @@ test('leaving aborts download through the actual production adapter and cannot r
  await f.center.activate('discover');assert.equal(f.body.querySelector('[data-package-install]').disabled,false);
 });
 
-test('fresh save is neutral while pending, automatically refreshes to confirmed and stops polling',async t=>{
+test('fresh save stays pending until the host save event, then verifies and keeps the open details',async t=>{
  const f=fixture(t),clock=uiClock(f);let reads=0;
- f.packages.listInstalled=async()=>{reads++;return [{id:'fixture.background',instanceId:'test',version:reads<2?null:'1.0.0',name:'Fixture',repoUrl:github.sourceUrl,enabled:true,
-  persistenceState:reads<2?'pending':undefined,persistenceError:reads<2?'尚未确认此脚本已持久保存。':''}];};
+ f.packages.listInstalled=async({verifySaved})=>{if(verifySaved)reads++;return [{id:'fixture.background',instanceId:'test',version:reads===0?null:'1.0.0',name:'Fixture',repoUrl:github.sourceUrl,enabled:true,
+  persistenceState:reads===0?'pending':'confirmed',persistenceError:reads===0?'尚未确认此脚本已持久保存。':''}];};
  await f.center.activate('installed');assert.doesNotMatch(f.body.textContent,/正在确认酒馆保存/);assert.equal(f.body.querySelector('[data-save-state=pending]').getAttribute('aria-busy'),'true');assert.equal(f.body.querySelector('.mm-extension-error'),null);
  const dialog=openInstalledDetails(f.host,'fixture.background'),body=dialog.querySelector('.mm-description-full');
  body.scrollTop=32;dialog.querySelector('[data-action$=":toggle"]').focus();
- await clock.advance(750);assert.equal(reads,2);
+ await clock.advance(750);assert.equal(reads,0);
+ await f.hostSaved();assert.equal(reads,1);
  assert.equal(f.body.querySelector('dialog'),dialog);
  assert.equal(dialog.querySelector('.mm-description-full').scrollTop,32);
  assert.equal(f.host.document.activeElement,dialog.querySelector('[data-action$=":toggle"]'));
  assert.equal(f.center.back(),true);
  assert.equal(f.host.document.activeElement,f.body.querySelector('[data-extension-id="fixture.background"] > .mm-catalog-row-open'));
  assert.equal(f.body.querySelector('[data-save-state=confirmed]').getAttribute('aria-busy'),'false');assert.doesNotMatch(f.body.textContent,/正在确认|尚未确认|已保存版本：待确认/);assert.equal(clock.tasks.size,0);
- await clock.advance(20000);assert.equal(reads,2);
+ await clock.advance(20000);await f.hostSaved();assert.equal(reads,1);
 });
 
-test('unconfirmed save remains a real warning after bounded retries and can be checked again',async t=>{
- const f=fixture(t),clock=uiClock(f);
- f.packages.listInstalled=async()=>[{id:'fixture.background',version:null,name:'Fixture',repoUrl:github.sourceUrl,enabled:true,persistenceState:'pending',persistenceError:'尚未确认此脚本已持久保存。'}];
+test('a failed automatic read does not pull settings in a loop and can be explicitly checked again',async t=>{
+ const f=fixture(t),clock=uiClock(f);let reads=0;
+ f.packages.listInstalled=async({verifySaved})=>{if(verifySaved)reads++;return [{id:'fixture.background',version:null,name:'Fixture',repoUrl:github.sourceUrl,enabled:true,persistenceState:'pending',persistenceError:'尚未确认此脚本已持久保存。'}];};
+ await f.center.activate('installed');
+ await f.hostSaved();await f.hostSaved();
+ assert.equal(reads,1);
  await f.center.activate('installed');openInstalledDetails(f.host,'fixture.background');await clock.advance(15000);
- assert.match(f.body.querySelector('.mm-extension-error').textContent,/尚未确认/);assert.ok(f.body.querySelector('[data-save-state=error]'));assert.equal(clock.tasks.size,0);
- await f.click('重新检查保存');assert.ok(f.body.querySelector('[data-save-state=pending]'));assert.doesNotMatch(f.body.textContent,/正在确认酒馆保存/);
+ assert.equal(reads,1);
+ assert.equal(f.body.querySelector('.mm-extension-error'),null);assert.ok(f.body.querySelector('[data-save-state=pending]'));assert.equal(clock.tasks.size,0);
+ await f.click('重新检查保存');assert.equal(reads,2);assert.ok(f.body.querySelector('[data-save-state=pending]'));assert.doesNotMatch(f.body.textContent,/正在确认酒馆保存/);
  f.center.leave();assert.equal(clock.tasks.size,0);
 });
 
@@ -852,24 +968,23 @@ test('installed rows and details use a registered script image, while catalog im
  await f.center.activate('discover');
  assert.equal(f.body.querySelector('[data-catalog-id] .mm-extension-icon img'),null);
 });
-test('Discord description editing preserves line breaks and brackets and reports its existing limit',async t=>{
+test('Discord description editing preserves line breaks and brackets and sends long descriptions intact',async t=>{
  const f=fixture(t,{identity:{profile:{displayName:'Fixture'}},request:()=>({items:[discord]})});await f.center.activate('mine');await f.click('编辑');
  const form=f.body.querySelector('form'),input=form.querySelector('[name=description]'),hint=form.querySelector('.mm-description-hint');
- assert.equal(input.tagName,'TEXTAREA');assert.equal(input.maxLength,2000);
- input.value='文'.repeat(2000);input.dispatchEvent(new f.host.Event('input'));assert.match(hint.textContent,/2000 \/ 2000.*已达上限/);
- const description='【功能】\n第一段。\n\n【用法】\n第二段！';input.value=description;input.dispatchEvent(new f.host.Event('input'));
- assert.match(hint.textContent,/支持换行/);assert.ok(hint.textContent.startsWith(description.length+' / 2000'));
+ assert.equal(input.tagName,'TEXTAREA');assert.equal(input.maxLength,-1);
+ const description='【功能】\n'+'文'.repeat(70000)+'\n\n【用法】\n第二段！';input.value=description;input.dispatchEvent(new f.host.Event('input'));
+ assert.match(hint.textContent,/支持换行/);assert.ok(hint.textContent.startsWith(description.length+' 字'));
  const key=new f.host.KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true,cancelable:true});input.dispatchEvent(key);assert.equal(key.defaultPrevented,false);
  form.dispatchEvent(new f.host.Event('submit',{cancelable:true}));await tick();assert.equal(f.calls.find(x=>x.options?.method==='PATCH').options.body.description,description);
 });
 
 
-test('save effects keep their elapsed time across polling and success only follows verified persistence',async t=>{
+test('save effects keep their elapsed time across re-rendering and success follows the host save check',async t=>{
  const f=fixture(t),clock=uiClock(f);let saved=false;
  f.packages.listInstalled=async()=>[{id:'fixture.background',version:saved?'1.0.0':null,name:'Fixture',enabled:true,persistenceState:saved?undefined:'pending',persistenceError:saved?'':'尚未确认此脚本已持久保存。'}];
  await f.center.activate('installed');assert.equal(f.body.querySelector('[data-save-state=pending]').style.getPropertyValue('--mm-save-elapsed'),'0ms');
- await clock.advance(750);assert.equal(f.body.querySelector('[data-save-state=pending]').style.getPropertyValue('--mm-save-elapsed'),'-750ms');
- saved=true;await clock.advance(750);assert.equal(f.body.querySelector('[data-save-state=confirmed]').style.getPropertyValue('--mm-save-elapsed'),'0ms');
+ await clock.advance(750);f.center.refresh();await tick();assert.equal(f.body.querySelector('[data-save-state=pending]').style.getPropertyValue('--mm-save-elapsed'),'-750ms');
+ saved=true;await clock.advance(750);await f.hostSaved();assert.equal(f.body.querySelector('[data-save-state=confirmed]').style.getPropertyValue('--mm-save-elapsed'),'0ms');
  await clock.advance(2000);await f.center.activate('installed');assert.equal(f.body.querySelector('[data-save-state=confirmed]').style.getPropertyValue('--mm-save-elapsed'),'-2000ms');assert.equal(clock.tasks.size,0);
 });
 test('ordinary confirmed listings do not replay ready effects and a running-version mismatch cannot look ready',async t=>{
@@ -909,4 +1024,493 @@ for (const runtimeConfirmed of [true,false]) test('Phase4 saved target removes s
  assert.equal(f.body.querySelector('[data-action="fixture.background:update"]'),null);
  if(runtimeConfirmed)assert.match(f.body.textContent,/新版运行已确认/);
  else {openInstalledDetails(f.host,'fixture.background');assert.match(f.body.textContent,/尚未完成新版运行确认/);assert.doesNotMatch(f.body.textContent,/新版运行已确认/);}
+});
+
+test('leaving immediately after install intent preserves verification/download and waits for authoritative saved success', async t=>{
+ const notificationCenter=createNotificationCenter();t.after(()=>notificationCenter.dispose());
+ const f=fixture(t,{notificationCenter});let inspected,installed,confirm,inspectSignal,installProgress;
+ const result={ok:true,action:'installed',persistence:'unconfirmed',id:'fixture.package',version:'1.0.1',instanceId:'installed-instance'};
+ f.packages.inspect=(_url,{signal})=>{inspectSignal=signal;return new Promise(resolve=>{inspected=resolve;});};
+ f.packages.install=(_candidate,{onProgress})=>{installProgress=onProgress;return new Promise(resolve=>{installed=resolve;});};
+ f.packages.confirmInstallation=()=>new Promise(resolve=>{confirm=resolve;});
+ const state=()=>notificationCenter.getSnapshot();
+ await f.center.activate('discover');f.body.querySelector('[data-package-install]').click();
+ assert.deepEqual(state().tasks,[]);f.center.leave();assert.equal(inspectSignal.aborted,false);
+ assert.equal(state().tasks[0].title,github.name);
+ inspected({installable:true,id:'fixture.package'});await tick();
+ installProgress('downloading',{receivedBytes:5,totalBytes:10});
+ assert.equal(state().tasks[0].progress,.5);
+ notificationCenter.open(state().tasks[0].key);notificationCenter.close();assert.equal(inspectSignal.aborted,false);
+ installed(result);await tick();assert.match(state().tasks[0].detail,/确认/);assert.equal(state().preview,null);
+ confirm({persistence:'confirmed'});await tick();
+ assert.equal(state().tasks.length,0);assert.equal(state().preview.status,'success');
+ assert.equal(f.center.getActive(),'discover');assert.equal(f.body.querySelector('[data-install-progress]').hidden,true);
+});
+
+test('returning to the precise install page restores its progress and suppresses all duplicate results', async t=>{
+ const notificationCenter=createNotificationCenter();t.after(()=>notificationCenter.dispose());
+ const f=fixture(t,{notificationCenter});let proceed,downloadProgress;
+ f.packages.install=(candidate,{onProgress})=>{downloadProgress=onProgress;return new Promise(resolve=>{proceed=resolve;});};
+ f.packages.confirmInstallation=async()=>({persistence:'confirmed'});
+ await f.center.activate('discover');await f.click('安装');f.center.leave();
+ downloadProgress('downloading',{receivedBytes:4,totalBytes:10});
+ assert.equal(notificationCenter.getSnapshot().tasks[0].progress,.4);
+ await f.center.activate('discover');assert.equal(f.body.querySelector('progress').value,40);
+ assert.equal(notificationCenter.getSnapshot().tasks.length,0);
+ proceed({ok:true,action:'installed',persistence:'unconfirmed',id:'fixture.package',instanceId:'installed-instance'});
+ await tick();await tick();
+ assert.equal(f.center.getActive(),'installed');assert.match(f.body.querySelector('[data-install-progress]').textContent,/保存已确认/);
+ const state=notificationCenter.getSnapshot();assert.deepEqual(state.groups,[]);assert.equal(state.preview,null);assert.equal(state.unread,0);
+});
+
+test('an unverified background install offers recovery without reporting success or a raw diagnostic', async t=>{
+ const notificationCenter=createNotificationCenter();t.after(()=>notificationCenter.dispose());
+ const f=fixture(t,{notificationCenter});let confirm;
+ f.packages.install=async()=>({ok:true,action:'installed',persistence:'unconfirmed',id:'fixture.package',instanceId:'installed-instance'});
+ f.packages.confirmInstallation=()=>new Promise((_,reject)=>{confirm=reject;});
+ await f.center.activate('discover');await f.click('安装');f.center.leave();confirm(Error('diagnostic secret'));await tick();
+ const entry=notificationCenter.getSnapshot().preview;
+ assert.equal(entry.status,'pending');assert.doesNotMatch(entry.title+' '+entry.detail,/diagnostic secret|安装成功/);
+ assert.ok(entry.actions.some(action=>action.label.includes('查看')));
+});
+
+test('foreground host write without a storage readback keeps its original tray neutral', async t=>{
+ const notificationCenter=createNotificationCenter();t.after(()=>notificationCenter.dispose());
+ const f=fixture(t,{notificationCenter});
+ f.packages.install=async()=>({ok:true,action:'installed',persistence:'unconfirmed',id:'fixture.package'});
+ f.packages.confirmInstallation=async()=>{throw Error('host unavailable');};
+ await f.center.activate('discover');await f.click('安装');
+ const tray=f.body.querySelector('[data-install-progress]');
+ assert.equal(tray.dataset.state,'pending');assert.match(tray.textContent,/保存尚未确认/);
+ assert.equal(tray.querySelector('progress').hasAttribute('value'),false);
+ assert.deepEqual(notificationCenter.getSnapshot().groups,[]);
+});
+
+test('switching between Hub tabs never carries install progress text into the general notice', async t=>{
+ const notificationCenter=createNotificationCenter();t.after(()=>notificationCenter.dispose());
+ const f=fixture(t,{notificationCenter});let progress;
+ f.packages.install=(_candidate,{onProgress})=>{progress=onProgress;return new Promise(()=>{});};
+ await f.center.activate('discover');await f.click('安装');
+ const notice=f.body.querySelector('.mm-center-notice'),tray=f.body.querySelector('[data-install-progress]');
+ progress('downloading',{receivedBytes:2,totalBytes:10});
+ assert.match(tray.querySelector('[role="status"]').textContent,/正在下载/);
+ await f.center.activate('installed');
+ assert.equal(tray.hidden,true);assert.equal(notice.textContent,'');
+ assert.equal(notificationCenter.getSnapshot().tasks[0].progress,.2);
+ f.center.report('其他扩展的读取失败');
+ progress('downloading',{receivedBytes:7,totalBytes:10});
+ assert.equal(notice.textContent,'其他扩展的读取失败');assert.equal(notice.hidden,false);
+ await f.center.activate('discover');
+ assert.equal(tray.hidden,false);assert.equal(tray.querySelector('progress').value,70);
+ assert.match(tray.querySelector('[role="status"]').textContent,/正在下载/);
+ assert.equal(notice.textContent,'其他扩展的读取失败');assert.equal(notice.hidden,false);
+ assert.deepEqual(notificationCenter.getSnapshot().tasks,[]);
+});
+
+function visibleFrames(host) {
+ let serial=0,time=0;
+ const frames=new Map(),intervals=new Set();
+ Object.defineProperty(host.document,'hidden',{configurable:true,value:false});
+ Object.defineProperty(host.performance,'now',{value:()=>time});
+ host.requestAnimationFrame=callback=>{frames.set(++serial,callback);return serial;};
+ host.cancelAnimationFrame=id=>frames.delete(id);
+ host.setInterval=()=>{intervals.add(++serial);return serial;};
+ host.clearInterval=id=>intervals.delete(id);
+ return {frames,intervals,setTime:ms=>{time=ms;},setHidden:value=>{
+  Object.defineProperty(host.document,'hidden',{configurable:true,value});
+  host.document.dispatchEvent(new host.Event('visibilitychange'));
+ },paint(){const pending=[...frames.values()];frames.clear();for(const callback of pending)callback(time);}};
+}
+
+test('one frame paints the latest inline-update bytes and speed, then confirmation supersedes queued progress',async t=>{
+ let clock;
+ const f=fixture(t,{configureHost:host=>{clock=visibleFrames(host);}}),id='fixture.background';
+ let progress,finish;
+ f.packages.listInstalled=async()=>[{id,name:'Fixture',version:'1.0.0',enabled:true,repoUrl:github.sourceUrl}];
+ f.packages.check=async()=>({available:true,version:'2.0.0'});
+ f.packages.update=(_id,_candidate,options)=>{progress=options.onProgress;return new Promise(resolve=>finish=resolve);};
+ await f.center.activate('installed');await f.click('检查更新');await f.click('更新');
+ const meter=()=>f.body.querySelector('.mm-update-meter'),observer=new f.host.MutationObserver(()=>{});
+ t.after(()=>observer.disconnect());
+ progress('downloading',{receivedBytes:0,totalBytes:4*1024*1024});
+ observer.observe(meter(),{subtree:true,attributes:true,childList:true,characterData:true});
+ clock.setTime(500);
+ for(let chunk=1;chunk<=256;chunk++)progress('downloading',{receivedBytes:chunk*16384,totalBytes:4*1024*1024});
+ assert.equal(clock.frames.size,1);assert.equal(meter().getAttribute('aria-valuenow'),'0');
+ assert.equal(observer.takeRecords().length,0);
+ clock.paint();
+ assert.equal(meter().getAttribute('aria-valuetext'),'100% · 8.0 MB/s');
+ assert.ok(observer.takeRecords().length>0);
+ progress('downloading',{receivedBytes:4*1024*1024,totalBytes:4*1024*1024});
+ progress('confirming');assert.equal(clock.frames.size,0);assert.equal(clock.intervals.size,0);
+ assert.match(meter().textContent,/保存/);assert.equal(meter().hasAttribute('aria-valuenow'),false);
+ finish({ok:true,action:'updated',persistence:'confirmed'});await tick();await tick();
+ assert.equal(meter().textContent,'✓');
+});
+
+test('background install pauses presentation timers and resumes latest bytes, relay and cancel invalidate queued paint',async t=>{
+ const notificationCenter=createNotificationCenter();t.after(()=>notificationCenter.dispose());
+ let clock;
+ const f=fixture(t,{notificationCenter,configureHost:host=>{clock=visibleFrames(host);}});
+ let progress,signal;
+ f.packages.install=(_candidate,opts)=>{
+  progress=opts.onProgress;signal=opts.signal;
+  return new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+ };
+ await f.center.activate('discover');await f.click('安装');
+ const panel=f.body.querySelector('[data-install-progress]'),bar=panel.querySelector('progress');
+ progress('downloading',{receivedBytes:0,totalBytes:10240});
+ for(const receivedBytes of [1024,2048,3072])progress('downloading',{receivedBytes,totalBytes:10240});
+ assert.equal(clock.frames.size,1);assert.equal(bar.value,0);
+ clock.paint();assert.equal(bar.value,30);assert.match(panel.textContent,/3\.0 KB \/ 10\.0 KB/);
+ clock.setHidden(true);assert.equal(clock.intervals.size,0);
+ progress('downloading',{receivedBytes:9216,totalBytes:10240});
+ assert.equal(clock.frames.size,0);assert.equal(bar.value,30);
+ clock.setHidden(false);assert.equal(bar.value,90);assert.equal(clock.intervals.size,1);
+ progress('downloading',{receivedBytes:10240,totalBytes:10240});
+ progress('relaying');assert.equal(clock.frames.size,0);assert.equal(clock.intervals.size,0);
+ assert.match(panel.textContent,/切换安全下载服务/);
+ progress('downloading',{receivedBytes:0,totalBytes:20480});assert.equal(bar.value,0);
+ progress('downloading',{receivedBytes:5120,totalBytes:20480});
+ panel.querySelector('[data-cancel-install]').click();await tick();await tick();
+ assert.equal(signal.aborted,true);assert.equal(clock.frames.size,0);assert.equal(clock.intervals.size,0);
+ assert.equal(panel.hidden,true);assert.deepEqual(notificationCenter.getSnapshot().tasks,[]);
+});
+
+test('submission and edit report a 101st code point without losing text or affecting the author and description',async t=>{
+ for(const edit of [true,false]){
+   const f=fixture(t,{identity:{profile:{displayName:'Fixture'}},request:()=>({items:[discord]})});
+   await f.center.activate('mine');await f.click(edit?'编辑':'提交扩展');
+   const form=f.body.querySelector('form'),input=form.elements.namedItem('name');
+   const set=name=>{input.value=name;input.dispatchEvent(new f.host.Event('input',{bubbles:true}));};
+   assert.equal(input.maxLength,-1);
+   const title='🌙'.repeat(98)+'e\u0301', tooLong=title+'甲';
+   set(tooLong);
+   assert.equal(input.value,tooLong);
+   assert.match(input.validationMessage,/100.*缩短/);
+   assert.match(form.querySelector('[role=alert]').textContent,/100.*缩短/);
+   form.dispatchEvent(new f.host.Event('submit',{cancelable:true}));await tick();
+   assert.equal(f.calls.filter(x=>x.options?.method).length,0);
+   assert.equal(input.value,tooLong);
+   set(title);assert.equal(input.validationMessage,'');
+   if(edit){
+     form.elements.namedItem('author').value='作者'.repeat(1201);
+     form.dispatchEvent(new f.host.Event('submit',{cancelable:true}));await tick();
+     const payload=f.calls.find(x=>x.options?.method==='PATCH').options.body;
+     assert.equal(payload.name,title);
+     assert.equal(payload.author,'作者'.repeat(1201));
+   }
+ }
+});
+test('discovery keeps complete search terms, replaces stale results with an error and accepts a shorter query',async t=>{
+ const a='🌙'.repeat(99)+'甲',b='🌙'.repeat(92)+'*+ %#&?乙',big='目录'.repeat(1201), queries=[];
+ const f=fixture(t,{request:path=>{
+   const q=new URL(path,'https://registry.example').searchParams.get('q');queries.push(q);
+   if(q===b)assert.ok(path.includes('%2A'));
+   if(q===big)throw Error('搜索请求过长（HTTP 431），请缩短搜索词后再试。');
+   return {items:[{...github,name:q||'初始条目'}],hasMore:false};
+ }});
+ await f.center.activate('discover');
+ for(const q of [a,b,big,a]){
+   const form=f.body.querySelector('.mm-catalog-search');
+   form.querySelector('input').value=q;form.dispatchEvent(new f.host.Event('submit',{cancelable:true}));await tick();
+   assert.equal(f.body.querySelector('.mm-catalog-search input').value,q);
+   assert.equal(queries.at(-1),q);
+   if(q===big){
+     assert.match(f.body.textContent,/HTTP 431.*缩短搜索词/);
+     assert.equal(f.body.querySelector('[data-catalog-id]'),null);
+   }else assert.equal(f.body.querySelector('[data-catalog-id] strong').textContent,q);
+ }
+ assert.deepEqual(queries,['',a,b,big,a]);
+});
+
+test('a long GitHub manifest stays intact when prefilled and authors can choose a shorter catalog title',async t=>{
+ const name='🌙'.repeat(101),author='作者'.repeat(1201);
+ const f=fixture(t,{identity:{profile:{displayName:'Fixture'}},request:path=>path.startsWith('/api/github/preview')?{compatibility:'installable',manifest:{name,author}}:{items:[]}});
+ await f.center.activate('mine');await f.click('提交扩展');
+ const form=f.body.querySelector('form'),input=form.elements.namedItem('name');
+ form.elements.namedItem('githubUrl').value=github.sourceUrl;
+ await f.click('读取 GitHub 资料');
+ assert.equal(input.value,name);
+ assert.match(input.validationMessage,/100.*缩短/);
+ assert.equal(form.elements.namedItem('author').value,author);
+ input.value='🌙'.repeat(100);input.dispatchEvent(new f.host.Event('input',{bubbles:true}));
+ assert.equal(input.validationMessage,'');
+ form.dispatchEvent(new f.host.Event('submit',{cancelable:true}));await tick();
+ const body=f.calls.find(x=>x.path==='/api/submissions' && x.options?.method==='POST').options.body;
+ assert.equal(body.name,input.value);assert.equal(body.author,author);
+});
+test('HTTP status hidden by the browser leaves a genuinely unknown search failure, not an invented 431',async t=>{
+ const f=fixture(t,{request:path=>{
+   if(path.includes('q=x'))throw Object.assign(Error('没有收到响应，请检查网络或缩短搜索词后再试。'),{code:'network_unavailable'});
+   return {items:[github]};
+ }});
+ await f.center.activate('discover');
+ const form=f.body.querySelector('.mm-catalog-search');
+ form.querySelector('input').value='x';
+ form.dispatchEvent(new f.host.Event('submit',{cancelable:true}));await tick();
+ assert.match(f.body.textContent,/检查网络或缩短搜索词/);
+ assert.doesNotMatch(f.body.textContent,/431|414/);
+ assert.equal(f.body.querySelector('[data-catalog-id]'),null);
+});
+
+test('Discovery and Installed share one public About and release; opening either list never fetches package data',async t=>{
+ const id='fixture.background',version='1.0.0',repoUrl=github.sourceUrl;
+ const calls=[];
+ const item={...github,version,visibility:'public',github:{...github.github,repositoryDescription:'同一份简介',release:{tag:'v1.0.0',version,id:53}}};
+ const f=fixture(t,{request:()=>({items:[item]}),configureHost(host){
+   host.fetch=async(url,opts)=>{calls.push(url);assert.equal(opts.credentials,'omit');return Response.json({id:53,draft:false,prerelease:false,tag_name:'v1.0.0',body:'测试日志'});};
+ }});
+ f.runtime.get(id).manifest.description='旧简介';
+ f.packages.listInstalled=async()=>[{id,name:'Fixture',version,enabled:true,repoUrl}];
+ await f.center.activate('discover');assert.deepEqual(calls,[]);
+ const first=openCatalogDetails(f,item.id);
+ assert.equal(first.querySelector('.mm-catalog-detail-description').textContent,'同一份简介');
+ first.querySelector('.mm-release-open').click();await tick();
+ assert.equal(f.body.querySelector('.mm-release-article').textContent,'测试日志');
+ assert(f.center.back());assert(first.open);assert(f.center.back());
+ await f.center.activate('installed');
+ const installed=openInstalledDetails(f.host,id);
+ assert.equal(installed.querySelector('.mm-catalog-detail-description').textContent,'同一份简介');
+ const scroll=installed.querySelector('.mm-description-full');scroll.scrollTop=32;
+ installed.querySelector('.mm-release-open').click();await tick();
+ assert.equal(f.body.querySelector('.mm-release-article').textContent,'测试日志');
+ f.center.refresh();await tick();
+ assert(f.center.back());assert(installed.open);assert.equal(scroll.scrollTop,32);
+ assert.equal(f.host.document.activeElement,installed.querySelector('.mm-release-open'));
+ assert.deepEqual(calls,['https://api.github.com/repos/example/extension/releases/tags/v1.0.0']);
+ assert(!f.calls.some(v=>typeof v==='string' && v.startsWith('install:')));
+});
+test('Installed rows leave the repository of every unopened extension alone',async t=>{
+ const reads=new Set(),requests=[];
+ const f=fixture(t,{configureHost(host) {
+   host.fetch=async url=>{requests.push(url);return Response.json({private:false,full_name:'example/item7',description:'当前项目'});};
+ }});
+ f.packages.listInstalled=async()=>Array.from({length:12},(_,i)=>({
+   id:'fixture.item'+i,version:'1.0.0',name:'项目 '+i,enabled:true,
+   get repoUrl(){reads.add(i);return 'https://github.com/example/item'+i;}
+ }));
+ await f.center.activate('installed');f.center.refresh();await tick();
+ assert.equal(reads.size,0);assert.deepEqual(requests,[]);
+ const dialog=openInstalledDetails(f.host,'fixture.item7');await tick();
+ assert.deepEqual([...reads],[7]);
+ assert.deepEqual(requests,['https://api.github.com/repos/example/item7']);
+ assert.equal(dialog.querySelector('.mm-catalog-detail-description').textContent,'当前项目');
+});
+test('Slow About never blocks controls, survives list updates, and is cancelled when leaving the dialog',async t=>{
+ const id='fixture.background',repoUrl=github.sourceUrl,requests=[];
+ const f=fixture(t,{configureHost(host){
+   host.fetch=(url,opts)=>new Promise(resolve=>requests.push({resolve,signal:opts.signal}));
+ }});
+ f.runtime.get(id).manifest.description='本地备用';
+ f.packages.listInstalled=async()=>[{id,name:'Fixture',version:'1.0.0',enabled:true,repoUrl}];
+ await f.center.activate('installed');assert.equal(requests.length,0);
+ const dialog=openInstalledDetails(f.host,id);await tick();
+ const description=()=>dialog.querySelector('.mm-catalog-detail-description').textContent;
+ assert.equal(description(),'本地备用');
+ const scroll=dialog.querySelector('.mm-description-full');scroll.scrollTop=91;
+ f.center.refresh();await tick();assert.equal(requests.length,1);
+ requests[0].resolve(Response.json({private:false,full_name:'example/extension',description:'新简介'}));await tick();
+ assert.equal(description(),'新简介');assert.equal(scroll.scrollTop,91);
+ assert(f.center.back());
+ const next=openInstalledDetails(f.host,id);await tick();
+ assert.equal(next.querySelector('.mm-catalog-detail-description').textContent,'新简介');
+ assert(f.center.back());assert(requests[1].signal.aborted);
+ requests[1].resolve(Response.json({private:false,full_name:'example/extension',description:'迟到'}));
+ await tick();assert(!f.body.querySelector('dialog[open]'));
+ assert(!Object.values(f.host.localStorage).includes('迟到'));
+});
+test('Current and offered release notes remain distinct even when a delayed response ignores abort',async t=>{
+ const id='fixture.background',version='1.0.0',repoUrl=github.sourceUrl,requests=[];
+ const f=fixture(t,{configureHost(host){
+   host.fetch=async(url,opts)=>{
+     if(!url.includes('/releases/'))return Response.json({full_name:'example/extension',private:false,description:'简介'});
+     return new Promise(resolve=>requests.push({resolve,signal:opts.signal,url}));
+   };
+ }});
+ f.packages.listInstalled=async()=>[{id,name:'Fixture',version,enabled:true,repoUrl}];
+ f.packages.check=async()=>({id,repoUrl,version:'1.2.0',tag:'v1.2.0',releaseId:64,installable:true,available:true,currentVersion:version});
+ await f.center.activate('installed');
+ f.body.querySelector('[data-action$=":check"]').click();await tick();await tick();
+ const detail=openInstalledDetails(f.host,id);
+ const buttons=detail.querySelectorAll('.mm-release-open');
+ assert.equal(buttons.length,2);
+ buttons[0].click();await tick();assert(f.center.back());
+ assert.equal(requests[0].signal.aborted,true);assert.match(requests[0].url,/tags\/v1.0.0$/);
+ buttons[1].click();await tick();assert.match(requests[1].url,/tags\/v1.2.0$/);
+ requests[1].resolve(Response.json({id:64,draft:false,prerelease:true,tag_name:'v1.2.0',body:'目标版本'}));await tick();
+ requests[0].resolve(Response.json({id:60,draft:false,prerelease:false,tag_name:'v1.0.0',body:'旧版本'}));await tick();
+ assert.equal(f.body.querySelector('.mm-release-article').textContent,'目标版本');
+ assert.equal(f.body.querySelector('.mm-release-dialog .mm-identity-badge').textContent,'预发布');
+ f.center.leave();assert(!f.body.querySelector('dialog[open]'));
+});
+
+test('installed actions precede the changelog and a Runtime refresh keeps inline reading and focus',async t=>{
+ const id='fixture.background',repoUrl=github.sourceUrl,requests=[];
+ const f=fixture(t,{configureHost(host){
+   host.IntersectionObserver=class{
+     constructor(fn){this.fn=fn;}
+     observe(){queueMicrotask(()=>this.fn([{isIntersecting:true}]));}
+     disconnect(){}
+   };
+   host.fetch=async url=>{
+     requests.push(url);
+     return Response.json(url.includes('/releases/')?
+       {id:31,draft:false,tag_name:'v1.0.0',body:'一\n二\n三\n四\n五\n六\n末行'}:
+       {private:false,full_name:'example/extension',description:'简介'});
+   };
+ }});
+ f.packages.listInstalled=async()=>[{id,name:'Fixture',version:'1.0.0',enabled:true,repoUrl}];
+ await f.center.activate('installed');assert.equal(requests.length,0);
+ const detail=openInstalledDetails(f.host,id),scroller=detail.querySelector('.mm-description-full');
+ const card=detail.querySelector('.mm-release-preview'),sample=card.querySelector('.mm-release-sample');
+ Object.defineProperties(sample.parentElement,{clientWidth:{value:300},clientHeight:{value:92}});
+ Object.defineProperty(sample,'scrollHeight',{value:115});
+ await tick();
+ assert(detail.querySelector('.mm-installed-management').compareDocumentPosition(card)&4);
+ assert(card.compareDocumentPosition(detail.querySelector('.mm-installed-tools'))&4);
+ assert(!detail.querySelector('.mm-installed-management [data-action$=":uninstall"]'));
+ assert(detail.querySelector('.mm-installed-tools [data-action$=":uninstall"]'));
+ const more=card.querySelector('.mm-release-more');
+ assert(!more.hidden);more.click();more.focus();scroller.scrollTop=67;
+ const article=card.querySelector('article');
+ assert.match(article.textContent,/末行/);
+ f.center.refresh();await tick();
+ assert.equal(detail.querySelector('.mm-release-preview article'),article);
+ assert.equal(f.host.document.activeElement,more);
+ assert.equal(scroller.scrollTop,67);assert.equal(requests.filter(x=>x.includes('/releases/')).length,1);
+ more.click();assert(!card.querySelector('article'));
+ assert(f.center.back());assert(!detail.isConnected);
+});
+
+test('Discover separates project data, links and release information without exposing install controls',async t=>{
+ const item={...github,type:'tavern_extension',distribution:'managed_install',visibility:'public',
+   github:{...github.github,repositoryDescription:'仓库简介 <script>',manifest:{id:'fixture.background'}}};
+ const f=fixture(t,{request:()=>({items:[item]})});
+ await f.center.activate('discover');
+ const details=openCatalogDetails(f,item.id),page=details.querySelector('.mm-discover-details');
+ assert.equal(page.querySelector('.mm-discover-installed').textContent,'已安装');
+ assert.equal(page.querySelector('.mm-catalog-detail-description').textContent,item.github.repositoryDescription);
+ assert(!page.querySelector('script,button[data-package-install]'));
+ assert.deepEqual([...page.querySelectorAll('.mm-catalog-stat dd')].map(v=>v.textContent),['GitHub','酒馆扩展','Hub 安装']);
+ assert.equal(page.querySelector('.mm-catalog-links a').href,item.sourceUrl);
+ assert.equal(page.querySelector('.mm-link-unavailable dd').textContent,'暂无');
+ assert(!page.querySelector('.mm-link-unavailable a'));
+ assert(f.center.back());
+ assert.equal(f.calls.filter(v=>v.path).length,1);
+});
+
+test('mine separates owner publication, visibility, moderation and runtime state without new detail reads',async t=>{
+ const entries=[
+  {...github,icon:'https://example.org/hub.png'},
+  {...discord,visibility:'discord_guild',status:'unlisted',icon:'javascript:alert(1)'},
+  {...github,id:'hidden',moderation:'hidden',moderationReason:'理由 <b>visible</b>'},
+ ];
+ const f=fixture(t,{identity:{profile:{displayName:'Author'}},request:()=>({items:entries})});
+ await f.center.activate('mine');
+ const rows=[...f.body.querySelectorAll('.mm-mine-row')];
+ assert.equal(rows.length,3);
+ assert.deepEqual(rows.map(r=>r.querySelector('.mm-mine-state').textContent),['已上架','已下架','已隐藏']);
+ assert.match(rows[0].textContent,/Fixture Author · GitHub · 所有人可见/);
+ assert.match(rows[1].textContent,/Discord · 仅该 Discord 服务器成员可见/);
+ assert(rows.every(r=>r.querySelector('[data-native-state]')&&r.querySelector('[data-action$=":edit"]')));
+ assert.equal(rows[0].querySelector('img').loading,'lazy');
+ assert.equal(rows[0].querySelector('img').referrerPolicy,'no-referrer');
+ assert(!rows[1].querySelector('img'));
+ assert(!rows[2].querySelector('[data-action$=":status"],script,b'));
+ assert.match(rows[2].querySelector('details').textContent,/理由 <b>visible<\/b>/);
+ assert.equal(f.calls.filter(v=>v.path).length,1);
+});
+
+test('mine uses each private receipt once without replacing other entries, even on returning to a pending listing',async t=>{
+ let resolve;
+ const f=fixture(t,{identity:{profile:{displayName:'Author'}},request:(path,opts)=>opts?.method==='POST'?
+  new Promise(r=>{resolve=r}):{items:[{...github},discord]}});
+ await f.center.activate('mine');await f.click('下架');
+ await f.click('编辑');await f.click('取消');
+ const other=f.body.querySelector('[data-action="dev-discord:edit"]');
+ const art=f.body.querySelector('.mm-mine-row .mm-extension-icon');
+ assert(f.body.querySelector('[data-action="dev-github:status"]').disabled);
+ assert(!other.disabled);
+ await f.click('下架');
+ assert.equal(f.calls.filter(v=>v.options?.method==='POST').length,1);
+ resolve({...github,status:'unlisted'});await tick();
+ assert(other.isConnected);assert.equal(f.body.querySelector('.mm-mine-state').textContent,'已下架');
+ assert.equal(f.body.querySelector('.mm-mine-row .mm-extension-icon'),art);
+ assert.equal(f.body.querySelector('[data-action="dev-github:status"]').textContent,'重新上架');
+ await f.click('编辑');await f.click('取消');
+ assert.equal(f.body.querySelector('.mm-mine-state').textContent,'已下架');
+ assert.equal(f.calls.filter(v=>v.path==='/api/submissions').length,1);
+});
+
+test('late changes never replace another submission draft or send it on the author’s behalf',async t=>{
+ let resolve;
+ const f=fixture(t,{identity:{profile:{displayName:'Author'}},request:(path,opts)=>opts?.method==='POST'?
+  new Promise(r=>{resolve=r}):{items:[{...github},discord]}});
+ await f.center.activate('mine');await f.click('下架');
+ f.body.querySelector('[data-action="dev-discord:edit"]').click();await tick();
+ const draft=f.body.querySelector('input[name="name"]');draft.value='尚未保存';
+ resolve({...github,status:'unlisted'});await tick();
+ assert(draft.isConnected);assert.equal(draft.value,'尚未保存');
+ assert.deepEqual(f.calls.filter(v=>v.path).map(v=>v.path),['/api/submissions','/api/submissions/dev-github/status']);
+ await f.click('取消');assert.equal(f.body.querySelector('.mm-mine-state').textContent,'已下架');
+ assert.equal(f.calls.filter(v=>v.path==='/api/submissions').length,1);
+});
+
+test('a listing failure stays local and the next account never inherits the error or a pending action',async t=>{
+ let reject,posts=0;
+ const f=fixture(t,{identity:{profile:{displayName:'Author'}},request:(path,opts)=>{
+  if(opts?.method!=='POST')return {items:[{...github},discord]};
+  ++posts;return new Promise((_,no)=>{reject=no});
+ }});
+ await f.center.activate('mine');await f.click('下架');
+ reject(Error('暂时无法下架'));await tick();
+ const row=f.body.querySelector('.mm-mine-row');
+ assert.equal(row.querySelector('[role=alert]').textContent,'暂时无法下架');
+ assert.equal(row.querySelector('.mm-mine-state').textContent,'已上架');
+ assert(!row.querySelector('.mm-mine-toggle').disabled);
+ await f.click('下架');assert.equal(posts,2);
+ f.registry.setIdentity({profile:{displayName:'Other author'}});await tick();
+ reject(Error('之前账号的错误'));await tick();
+ assert(!f.body.querySelector('[role=alert]'));assert(!f.body.querySelector('.mm-mine-toggle').disabled);
+ assert.doesNotMatch(f.body.textContent,/之前账号的错误|暂时无法下架/);
+});
+
+test('edit uses the current About, swaps the page back on cancel and restores focus without saving',async t=>{
+ const own={...github,github:{...github.github,repositoryDescription:'仓库简介 <b>按原文显示</b>'}};
+ const f=fixture(t,{identity:{profile:{displayName:'Example'}},request:()=>({items:[own]})});
+ await f.center.activate('mine');await f.click('编辑');
+ const form=f.body.querySelector('form'),about=form.querySelector('[data-github-description]');
+ assert.equal(form.getAttribute('aria-label'),'编辑投稿');
+ assert(!f.body.querySelector('.mm-mine-submit'));
+ assert.deepEqual([...form.querySelectorAll('.mm-submission-grid>section h3')].map(h=>h.firstChild.nextSibling.textContent),['项目来源','展示信息','发布范围']);
+ assert.equal(about.hidden,false);assert.equal(about.textContent,own.github.repositoryDescription);assert(!about.querySelector('b'));
+ assert.deepEqual([...form.querySelectorAll('footer .mm-hub-capsule-actions button')].map(b=>b.textContent),['取消','保存修改']);
+ const url=form.elements.githubUrl;
+ url.value='';url.dispatchEvent(new f.host.Event('input'));assert(about.hidden);assert(!about.textContent);
+ await f.click('取消');
+ assert(!form.isConnected);assert(f.body.querySelector('.mm-mine-submit'));
+ assert.equal(f.host.document.activeElement.dataset.action,own.id+':edit');
+ assert.equal(f.calls.filter(v=>v.path).length,1);
+});
+
+test('failed submission preserves all edits, releases only the submit action and clears stale form errors',async t=>{
+ let rejectSave;
+ const f=fixture(t,{identity:{profile:{displayName:'Fixture'}},request:(path,opts)=>opts?.method==='POST'
+   ?new Promise((resolve,reject)=>{rejectSave=reject;}):{items:[]}});
+ await f.center.activate('mine');await f.click('提交扩展');
+ const form=f.body.querySelector('form'),save=form.querySelector('button[type=submit]'),name=form.elements.namedItem('name');
+ assert.equal(form.getAttribute('aria-label'),'提交扩展');
+ name.value='🐑'.repeat(101);name.dispatchEvent(new f.host.Event('input'));
+ assert.equal(name.getAttribute('aria-invalid'),'true');assert.equal(name.value,'🐑'.repeat(101));
+ name.value='小羊';name.dispatchEvent(new f.host.Event('input'));assert(!name.hasAttribute('aria-invalid'));
+ form.elements.author.value='星星';form.elements.githubUrl.value=github.sourceUrl;
+ save.click();save.click();
+ assert.equal(save.textContent,'提交中…');assert(save.disabled);assert(!form.querySelector('footer button[type=button]').disabled);
+ assert.equal(f.calls.filter(v=>v.options?.method==='POST').length,1);
+ rejectSave(Error('稍后再试'));await tick();
+ assert.equal(form.querySelector('.mm-center-notice.mm-extension-error').textContent,'稍后再试');
+ assert.equal(save.textContent,'提交扩展');assert(!save.disabled);
+ assert.equal(name.value,'小羊');assert.equal(form.elements.author.value,'星星');assert.equal(form.elements.githubUrl.value,github.sourceUrl);
+ await f.click('取消');assert(!f.body.querySelector('.mm-center-notice.mm-extension-error'));
 });

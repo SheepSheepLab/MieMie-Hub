@@ -190,7 +190,7 @@ test('declared launcher without callable open warns but preserves activation and
   }
 });
 
-for (const mode of ['sync', 'async', 'timeout']) {
+for (const mode of ['sync', 'async', 'late-error']) {
   test(`${mode} open failure preserves background resources and permits a successful retry`, async () => {
     const runtime = createExtensionRuntime({timeoutMs: 40});
     const target = new EventTarget(); let hits = 0, stops = 0, cleaned = 0, opened = 0, signal;
@@ -203,7 +203,7 @@ for (const mode of ['sync', 'async', 'timeout']) {
         open() {
           if (++opened > 1) return api.showMessage('recovered');
           if (mode === 'async') return Promise.reject(Error('open fault'));
-          if (mode === 'timeout') return new Promise(() => {});
+          if (mode === 'late-error') return new Promise((_, reject) => setTimeout(() => reject(Error('late open fault')), 65));
           throw Error('open fault');
         },
         deactivate() {stops++;},
@@ -278,16 +278,38 @@ test('disable cancels in-progress activation and late work cannot reopen a panel
   await runtime.dispose();
 });
 
-test('hanging lifecycle times out while another extension remains usable', async () => {
+test('a pending activation is cancelable without waiting on the provider, while another extension remains usable', async () => {
   const runtime = createExtensionRuntime({timeoutMs: 30}); let cleaned = 0;
   runtime.register(manifest('test.hang'), api => {api.onCleanup(() => cleaned++); return {activate: () => new Promise(() => {}), open() {}};});
   runtime.register(sample, sampleFactory);
   const hanging = runtime.enable('test.hang');
   assert.equal((await runtime.enable(sample.id)).ok, true);
   assert.equal((await runtime.open(sample.id)).ok, true);
-  assert.equal((await hanging).ok, false);
-  assert.equal(runtime.get('test.hang').state, 'error'); assert.equal(cleaned, 1);
+  assert.equal(runtime.get('test.hang').state, 'enabling');
+  assert.equal((await runtime.disable('test.hang')).ok,true);
+  assert.deepEqual(await hanging,{ok:false,cancelled:true});
+  assert.equal(runtime.get('test.hang').state, 'disabled'); assert.equal(cleaned, 1);
   await runtime.dispose();
+});
+
+test('creation, activation, open, deactivation and cleanup follow the live extension past 180 seconds each',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const r=createExtensionRuntime();const calls=[];
+  const delay=phase=>new Promise(resolve=>{calls.push(phase);setTimeout(resolve,181000);});
+  const advance=async name=>{
+    await new Promise(setImmediate);assert.equal(calls.at(-1),name);
+    t.mock.timers.tick(181001);await new Promise(setImmediate);
+  };
+  r.register(manifest('test.slow.owner'),async api=>{
+    api.onCleanup(()=>delay('cleanup'));await delay('factory');
+    return {activate:()=>delay('activate'),open:()=>delay('open'),deactivate:()=>delay('stop')};
+  });
+  const ready=r.enable('test.slow.owner');
+  await advance('factory');await advance('activate');assert.equal((await ready).ok,true);
+  const window=r.open('test.slow.owner');await advance('open');assert.equal((await window).ok,true);
+  const stop=r.disable('test.slow.owner');await advance('stop');await advance('cleanup');assert.equal((await stop).ok,true);
+  assert.deepEqual(calls,['factory','activate','open','stop','cleanup']);
+  assert.equal(r.get('test.slow.owner').error,'');await r.dispose();
 });
 
 test('tracked event listener is released on disable, without duplicates on re-enable', async () => {
@@ -373,4 +395,40 @@ test('API 2 show/close requires the exact current request and session, preservin
  await r.open('test.surface.b');assert.equal(apis[0].showPanel(leases[0]),false);assert.equal(apis[1].closePanel(leases[0]),false);
  await r.disable('test.surface.a');assert.equal(apis[0].closePanel(leases[0]),false);assert.equal(cleaned,1);assert.equal(apis[1].closePanel(leases[1]),true);
  assert.ok(Object.isFrozen(apis[1]));assert.deepEqual(Object.keys(apis[1]).sort(),['attachPanel','closePanel','guard','manifest','onCleanup','registerBackHandler','registerNativeWindow','showMessage','showPanel','signal'].sort());
+});
+
+test('optional notification sources use Manifest identity and are revoked on session disable', async t=>{
+ const {createNotificationCenter}=await import('../src/notification-center.js');
+ const center=createNotificationCenter();t.after(()=>center.dispose());
+ const runtime=createExtensionRuntime({onNotifications:center.registerSource});t.after(()=>runtime.dispose());
+ let source;
+ runtime.register(manifest('test.notice',false),api=>({activate(){
+  source=api.registerNotifications({id:'pretend.other',label:'Forged',accent:'#aa88ff'});
+  source.upsertPanel('controls',{title:'Controls'});
+  assert.equal(api.registerNotifications(),false);
+ }}));
+ assert.equal((await runtime.enable('test.notice')).ok,true);
+ const group=center.getSnapshot().groups[0];assert.equal(group.id,'test.notice');assert.equal(group.label,'test.notice');assert.equal(group.accent,'#aa88ff');
+ const disabled=runtime.disable('test.notice');assert.deepEqual(center.getSnapshot().groups,[]);await disabled;
+ assert.equal(source.upsertTask('late',{title:'Late'}),false);
+ const legacy=createExtensionRuntime();t.after(()=>legacy.dispose());
+ let capability;legacy.register(manifest('test.legacy',false),api=>{capability=api.registerNotifications;return {};});
+ assert.equal((await legacy.enable('test.legacy')).ok,true);assert.equal(capability,undefined);
+});
+
+test('Runtime preserves full registration and launcher text independently of the catalog name rule', async t => {
+  const runtime = createExtensionRuntime();
+  t.after(() => runtime.dispose());
+  for (const id of ['a', 'runtime.'+'x'.repeat(201)+'a', 'runtime.'+'x'.repeat(201)+'b']) {
+    const declared = { ...manifest(id), name:'扩展'.repeat(64),
+      contributes:{launcher:{title:'快捷入口'.repeat(24),icon:'\u{1f315}'.repeat(32)}} };
+    let opened = 0;
+    const make = () => ({open(){ opened++; }});
+    assert.equal(runtime.register(declared, make).ok, true);
+    assert.equal(runtime.register(declared, make).ok, false);
+    assert.equal((await runtime.enable(id)).ok, true);
+    assert.deepEqual(runtime.get(id).manifest, declared);
+    assert.equal((await runtime.open(id)).ok, true);
+    assert.equal(opened, 1);
+  }
 });

@@ -74,6 +74,10 @@ Hub 主球位置、Extension 注册／启用偏好、时间线变量与世界书
 - `tools/build.mjs`：严格版本、构建身份、ASCII 附件及机器更新元数据。
 
 本文件记录Hub自更新边界。Hub0.3.0另有独立Extension Package和Registry模块，详见ECOSYSTEM.md；未来Loader/Core仍未实现。
+
+## 2027.1.0 候选版直连与宿主设置读回
+
+Hub 从官方 GitHub 直连读取更新包时，以 Release 与机器元数据一致声明的长度及实际 SHA-256 完成校验。只有回退使用 Registry 转发时才适用该服务现行的 16 MiB 安装包上限。机器元数据仍受 64 KiB 限制。原生同源保存确认按宿主实际返回读取整份设置，并且只提取所需的脚本实例、名称和正文。宿主报错、解析异常或目标记录不匹配时仍按原方式拒绝更新或保留待确认。
 # Hub 0.5.1 download transport
 
 Hub Release metadata still comes from the fixed official GitHub API. If a binary
@@ -121,3 +125,5 @@ Hub 自更新与 Managed Extension 更新共用 `src/script-update-fields.js`。
 GitHub 官方附件请求返回 HTTP 403 或 429 时，可以使用已有的 Registry 附件转发。下载后的附件来源、大小、哈希和 Release 一致性仍须全部通过校验。宿主保存接口的 HTTP 401 或 403 继续按宿主会话异常处理。
 
 TT 酒馆桌面端使用 `tauri://localhost` 时，Hub 仅在检测到 TT 宿主及其原生桥接后，通过宿主路由读取本地 `/api/settings/get`，供 Hub 自更新和扩展保存确认共用。支持 HTTP(S) 的宿主沿用现有同源确认。
+
+2027.1.0 候选版的 Hub 安装包等待按实际正文进展计算。每收到一段通过声明长度检查的非空字节，就重新计算原有 60 秒等待。机器元数据、最终 SHA-256、Release 复读和本地保存确认继续执行各自检查。

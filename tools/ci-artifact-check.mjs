@@ -8,7 +8,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import {HUB_PRODUCT} from '../src/product-identity.js';
-import {HUB_UPDATE_PACKAGE_ID, HUB_UPDATE_ASSET_LIMIT, HUB_UPDATE_METADATA_LIMIT, validateHubUpdateMetadata, validateHubUpdatePackage} from '../src/hub-self-update.js';
+import {HUB_UPDATE_PACKAGE_ID, validateHubUpdateMetadata, validateHubUpdatePackage} from '../src/hub-self-update.js';
 import {assertExtensionRuntimeCompatibility} from '../src/extension-runtime.js';
 import {inspectContent} from './ci-source-check.mjs';
 
@@ -37,7 +37,7 @@ export async function verifyDirectory(directory, mode) {
   const files = new Map();
   for (const name of names) {
     const file=path.join(directory,name), stat=await lstat(file);
-    assert.ok(stat.isFile() && stat.size>0 && stat.size <= (name==='MieMie-Hub-update.json'?HUB_UPDATE_METADATA_LIMIT:HUB_UPDATE_ASSET_LIMIT),'Regular bounded build file');
+    assert.ok(stat.isFile() && stat.size>0 && Number.isSafeInteger(stat.size),'Regular nonempty build file with exact byte count');
     files.set(name,await readFile(file));
   }
   const bytes=files.get(ascii), metadata=JSON.parse(files.get('MieMie-Hub-update.json'));
@@ -79,6 +79,7 @@ export async function verifyDirectory(directory, mode) {
     assert.match(entry.directory,/^extensions\/[a-z0-9-]+$/);
     const manifest=await json(entry.directory+'/manifest.json');
     assertExtensionRuntimeCompatibility(manifest);
+    if (entry.versionSource==='hub') manifest.version=pkg.version;
     const present=mode!=='unbundled';
     assert.equal(content.includes('manifest:'+JSON.stringify(manifest)),present,'Bundled Manifest '+manifest.id);
     assert.equal(content.includes('function '+entry.factory+'('),present,'Bundled factory '+manifest.id);

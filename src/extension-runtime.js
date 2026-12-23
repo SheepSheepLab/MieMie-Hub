@@ -20,7 +20,7 @@ export function assertExtensionRuntimeCompatibility(manifest) {
 export function createExtensionRuntime(options = {}) {
   const records = new Map();
   const guardedCallbacks = new WeakMap();
-  const timeoutMs = options.timeoutMs ?? 10000;
+  const RuntimePromise = options.Promise ?? Promise;
   let disposed = false;
   const messageOf = error => error instanceof Error ? error.message : String(error);
   const copy = value => JSON.parse(JSON.stringify(value));
@@ -46,23 +46,40 @@ export function createExtensionRuntime(options = {}) {
   function validate(manifest) {
     const m = copy(manifest);
     assertExtensionRuntimeCompatibility(m);
-    if (typeof m.id !== 'string' || !/^[a-z0-9][a-z0-9._-]{1,79}$/.test(m.id)) throw Error('扩展 ID 无效。');
-    if (typeof m.name !== 'string' || !m.name.trim() || m.name.length > 80) throw Error('扩展名称无效。');
+    if (typeof m.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$(?![\s\S])/.test(m.id)) throw Error('扩展 ID 无效。');
+    if (typeof m.name !== 'string' || !m.name.trim()) throw Error('扩展名称无效。');
     if (typeof m.version !== 'string' || !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$(?![\s\S])/.test(m.version)) throw Error('扩展版本需使用合法的 x.y.z 格式。');
     if (m.contributes?.launcher !== undefined) {
       const launcher = m.contributes.launcher;
-      if (!launcher || typeof launcher !== 'object' || typeof launcher.title !== 'string' || !launcher.title.trim() || launcher.title.length > 60) throw Error('快捷入口标题无效。');
-      if (launcher.icon !== undefined && (typeof launcher.icon !== 'string' || launcher.icon.length > 16)) throw Error('本阶段快捷入口图标仅支持短文本或 emoji。');
+      if (!launcher || typeof launcher !== 'object' || typeof launcher.title !== 'string' || !launcher.title.trim()) throw Error('快捷入口标题无效。');
+      if (launcher.icon !== undefined && typeof launcher.icon !== 'string') throw Error('快捷入口图标需要使用文本或 emoji。');
     }
     return m;
   }
-  function bounded(fn, label, limit = timeoutMs) {
-    let timer;
-    return Promise.race([
-      Promise.resolve().then(fn),
-      new Promise((_, reject) => { timer = (options.setTimeout || setTimeout)(() => reject(Error(label + '超时。')), limit); }),
-    ]).finally(() => (options.clearTimeout || clearTimeout)(timer));
+  // Slow code may still finish successfully. Release this session's wait only
+  // when the owning extension/window has actually gone away. Observe late
+  // rejections even after release; never let them invalidate the next owner.
+  function whileOwned(work, ...signals) {
+    return new RuntimePromise((resolve, reject) => {
+      let settled = false;
+      const settle = (done, value) => {
+        if (settled) return;
+        settled = true;
+        for (const signal of signals) signal?.removeEventListener('abort', cancel);
+        done(value);
+      };
+      const cancel = () => settle(resolve);
+      RuntimePromise.resolve(work).then(value => settle(resolve, value), error => settle(reject, error));
+      for (const signal of signals) {
+        if (signal?.aborted) { cancel(); break; }
+        signal?.addEventListener('abort', cancel, {once: true});
+      }
+    });
   }
+  function runCleanup(fn) {
+    return whileOwned(RuntimePromise.resolve().then(fn), options.detached);
+  }
+
   function report(record, phase, error) {
     record.error = phase + '：' + messageOf(error);
     try { options.onError?.(record.manifest.id, record.error); } catch (_) {}
@@ -81,34 +98,37 @@ export function createExtensionRuntime(options = {}) {
       record.session.controller.abort();
     }
   }
-  async function cleanOne(record, fn) {
-    try { await bounded(fn, '清理', Math.min(timeoutMs, 2000)); }
-    catch (error) { report(record, '清理', error); }
+  function cleanOne(record, fn) {
+    return runCleanup(fn).catch(error => report(record, '清理', error));
   }
-  async function teardown(record) {
+  function teardown(record) {
     const session = record.session;
-    if (!session) return;
+    if (!session) return RuntimePromise.resolve();
     record.session = null;
     session.backHandler = null;
     session.active = false;
     session.closed = true;
     session.controller.abort();
     try { options.onClose?.(record.manifest.id); } catch (_) {}
+    let deactivation = RuntimePromise.resolve();
     try {
       // Reading an Extension-owned lifecycle property can itself throw.
-      if (typeof session.instance?.deactivate === 'function') await bounded(() => session.instance.deactivate(), '停用');
+      if (typeof session.instance?.deactivate === 'function') deactivation = runCleanup(() => session.instance.deactivate());
     } catch (error) { report(record, '停用', error); }
     // A failed disposer does not prevent the remaining disposers from running.
-    for (const fn of session.cleanups.splice(0).reverse()) await cleanOne(record, fn);
+    return deactivation.catch(error => report(record, '停用', error)).then(() =>
+      session.cleanups.splice(0).reverse().reduce((pending, fn) => pending.then(() => cleanOne(record, fn)), RuntimePromise.resolve())
+    );
   }
   function enqueue(record, action) {
-    const result = record.queue.then(action, action).catch(async error => {
+    const result = record.queue.then(action, action).catch(error => {
       report(record, '运行', error);
       revoke(record);
-      await teardown(record);
-      record.state = 'error';
-      notify('error', record);
-      return failResult(error);
+      return teardown(record).then(() => {
+        record.state = 'error';
+        notify('error', record);
+        return failResult(error);
+      });
     });
     record.queue = result;
     return result;
@@ -117,7 +137,28 @@ export function createExtensionRuntime(options = {}) {
     return !disposed && records.get(record.manifest.id) === record && record.session === session && session.active && !session.closed && !session.controller.signal.aborted;
   }
   function context(record, session) {
+    let notificationLease;
+    const notificationCapability = typeof options.onNotifications === 'function' ? {
+      registerNotifications({accent} = {}) {
+        if (!current(record, session) || notificationLease) return false;
+        const {id, name:label, icon} = record.manifest;
+        const source = options.onNotifications({id,label,accent,icon});
+        if (!source) return false;
+        const signal = session.controller.signal;
+        const dispose = () => {
+          if (notificationLease !== lease) return;
+          notificationLease = null;
+          signal.removeEventListener('abort',dispose);
+          source.dispose();
+        };
+        const lease = Object.freeze({...source,dispose});
+        notificationLease = lease;
+        signal.addEventListener('abort',dispose,{once:true});
+        return lease;
+      },
+    } : {};
     return Object.freeze({
+      ...notificationCapability,
       manifest: copy(record.manifest),
       signal: session.controller.signal,
       showMessage(text) {
@@ -220,7 +261,7 @@ export function createExtensionRuntime(options = {}) {
       // The Host supplies this resolver at construction; register/provide callers
       // cannot assign identity through a manifest or an extra argument.
       const classification = options.resolveClassification?.(m, factory) === 'official' ? 'official' : 'community';
-      const record = {manifest: m, factory, classification, state: 'disabled', error: '', launcherError: '', generation: 0, session: null, queue: Promise.resolve()};
+      const record = {manifest: m, factory, classification, state: 'disabled', error: '', launcherError: '', generation: 0, session: null, queue: RuntimePromise.resolve()};
       records.set(m.id, record);
       notify('register', record);
       return {ok: true, extension: snapshot(record)};
@@ -230,10 +271,12 @@ export function createExtensionRuntime(options = {}) {
     const record = records.get(id);
     if (!record || disposed) return Promise.resolve(failResult('扩展未注册或 Hub 已关闭。'));
     if (record.state === 'enabled') return Promise.resolve({ok: true});
+    if (record.state === 'enabling') return record.queue;
     const generation = ++record.generation;
     return enqueue(record, async () => {
       if (disposed || records.get(id) !== record || generation !== record.generation) return {ok: false, cancelled: true};
       await teardown(record);
+      if (disposed || records.get(id) !== record || generation !== record.generation) return {ok: false, cancelled: true};
       record.error = '';
       record.launcherError = '';
       record.state = 'enabling';
@@ -245,7 +288,7 @@ export function createExtensionRuntime(options = {}) {
         // Never expose the private runtime record as an extension's receiver.
         // Lifecycle methods still run on the extension's own returned instance.
         const factory = record.factory;
-        const creation = Promise.resolve().then(() => factory(api)).then(instance => {
+        const creation = RuntimePromise.resolve().then(() => current(record, session) ? factory(api) : {}).then(instance => {
           if (!instance || typeof instance !== 'object') throw Error('扩展工厂必须返回生命周期对象。');
           if (!session.closed) session.instance = instance;
           for (const name of ['activate', 'deactivate']) if (instance[name] !== undefined && typeof instance[name] !== 'function') throw Error(name + ' 必须是函数。');
@@ -254,11 +297,11 @@ export function createExtensionRuntime(options = {}) {
           }
           return instance;
         });
-        const instance = await bounded(() => creation, '创建');
+        const instance = await whileOwned(creation, session.controller.signal);
         if (!current(record, session) || generation !== record.generation) {
           await teardown(record); record.state = 'disabled'; return {ok: false, cancelled: true};
         }
-        if (instance.activate) await bounded(() => instance.activate(), '启用');
+        if (instance.activate) await whileOwned(instance.activate(), session.controller.signal);
         if (!current(record, session) || generation !== record.generation) {
           await teardown(record); record.state = 'disabled'; return {ok: false, cancelled: true};
         }
@@ -289,12 +332,11 @@ export function createExtensionRuntime(options = {}) {
     revoke(record);
     record.state = 'disabling';
     notify('transition', record);
-    return enqueue(record, async () => {
-      await teardown(record);
+    return enqueue(record, () => teardown(record).then(() => {
       record.state = 'disabled';
       notify('disable', record);
       return {ok: true, cleanupError: record.error || null};
-    });
+    }));
   }
   function uninstall(id) {
     const record = records.get(id);
@@ -302,13 +344,14 @@ export function createExtensionRuntime(options = {}) {
     revoke(record);
     record.state = 'uninstalling';
     notify('transition', record);
-    return enqueue(record, async () => {
-      await teardown(record);
+    // Source withdrawal and Hub disposal may be enqueued during the same
+    // iframe removal, so completion must stay on the Tavern Promise chain.
+    return enqueue(record, () => teardown(record).then(() => {
       if (records.get(id) === record) records.delete(id);
       record.state = 'uninstalled';
       notify('uninstall', record);
       return {ok: true, cleanupError: record.error || null};
-    });
+    }));
   }
   function open(id) {
     const record = records.get(id), session = record?.session;
@@ -331,7 +374,7 @@ export function createExtensionRuntime(options = {}) {
         const guarded = guardedCallbacks.get(handler);
         const callback = guarded?.session === session ? guarded.fn : handler;
         if(options.onBeforeOpen?.(id,lease)===false)throw Error('Native Window 未能释放控制权。');
-        await bounded(() => valid() ? callback.call(session.instance, lease) : false, '打开');
+        if (valid()) await whileOwned(callback.call(session.instance, lease), session.controller.signal, lease.signal);
         if (!valid()) return record.error ? failResult(record.error) : {ok: false, cancelled: true};
         if (record.launcherError) { record.launcherError = ''; notify('launcher', record); }
         return {ok: true};
@@ -343,14 +386,13 @@ export function createExtensionRuntime(options = {}) {
       }
     });
   }
-  async function dispose() {
-    if (disposed) return;
+  function dispose() {
+    if (disposed) return RuntimePromise.resolve();
     disposed = true;
-    await Promise.allSettled([...records.values()].map(record => {
+    return RuntimePromise.allSettled([...records.values()].map(record => {
       revoke(record);
       return enqueue(record, () => teardown(record));
-    }));
-    records.clear();
+    })).then(() => records.clear());
   }
   // Host-private dispatch. Never exported on publicHub.extensions or on api.
   function hasBackHandler(id) {

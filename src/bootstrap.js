@@ -4,15 +4,37 @@ const previousHubDisposal=h.__MieMieHubDisposal;
 if(previousHubDisposal){
   let cancelled=false;const cancel=()=>{cancelled=true;};
   window.addEventListener('pagehide',cancel,{once:true});window.addEventListener('unload',cancel,{once:true});
+  previousHubDisposal.successorWaiting?.();
   void previousHubDisposal.then(()=>{
     window.removeEventListener('pagehide',cancel);window.removeEventListener('unload',cancel);
     if(!cancelled&&!h.__MieMieHub)startHub();
   });
 }else startHub();
 function startHub(){
+let hubUI;
 const hubShell=createHubRoot(h,HUB_ASSETS);
+const notificationCenter = createNotificationCenter({setTimeout:h.setTimeout.bind(h),clearTimeout:h.clearTimeout.bind(h)});
+const hubNotificationSource = notificationCenter.registerSource({id:'miemie.hub',label:HUB_PRODUCT.englishName,accent:'#A882FF'});
+const notificationStyle = h.document.createElement('style');
+notificationStyle.dataset.mmNotificationStyles = '';
+notificationStyle.textContent = HUB_ASSETS.notificationStyles;
+h.document.head.append(notificationStyle);
+const notificationView = createNotificationView({host:h.document.body,center:notificationCenter,mascotUrl:HUB_ASSETS.notificationMascot});
+function isReplyVisible(messageId) {
+  const doc = h.document;
+  if (doc.hidden) return false;
+  const chat = doc.getElementById('chat'), row = chat?.querySelector(`.mes[mesid="${messageId}"]`);
+  if (!row) return false;
+  const chatBounds = chat.getBoundingClientRect(), bounds = row.getBoundingClientRect();
+  const left = Math.max(chatBounds.left,bounds.left,0), right = Math.min(chatBounds.right,bounds.right,h.innerWidth);
+  const top = Math.max(chatBounds.top,bounds.top,0), bottom = Math.min(chatBounds.bottom,bounds.bottom,h.innerHeight);
+  if (right<=left || bottom<=top) return false;
+  if (typeof doc.elementFromPoint !== 'function') return true;
+  return [.25,.5,.75].some(fraction => row.contains(doc.elementFromPoint(left+(right-left)*fraction,(top+bottom)/2)));
+}
+const disconnectNativeNotifications = connectTavernNotifications({host:h,center:notificationCenter,isReplyVisible});
 const HUB_STATE_KEY = 'miemie_hub_extensions_v1';
-let hubUI, hubDisposed = false, savedHubState = {version: 1, extensions: {}};
+let hubDisposed = false, savedHubState = {version: 1, extensions: {}};
 const sources = new Map(), withdrawing = new Set();
 // Official distribution policy is separate from the standard Extension Manifest.
 const bundledPolicies = new Map(BUNDLED_EXTENSIONS.map(entry => [entry.manifest.id, Object.freeze({...entry.policy})]));
@@ -27,13 +49,16 @@ function persistHubChange(event) {
   try { h.localStorage.setItem(HUB_STATE_KEY, JSON.stringify(savedHubState)); }
   catch (_) { hubUI?.report('扩展状态本次未能保存；当前页面仍可使用。'); }
 }
+const packageRuntimeListeners = new Set();
+// When Helper removes the old iframe WebKit can discard all of that realm's
+// continuations. Observe actual detachment instead of guessing a cleanup time.
+const hubFrame = window.frameElement;
+const detached = new h.AbortController();
 const extensionRuntime = createExtensionRuntime({
-  // Helper may remove this iframe before bounded async cleanup completes.
-  // Helper already provides host Lodash. Its delay callback belongs to the
-  // host realm, so iframe removal cannot discard the timeout. No new timers.
-  setTimeout: h._?.delay || h.setTimeout.bind(h), clearTimeout: h.clearTimeout.bind(h),
+  Promise: h.Promise, detached: detached.signal,
   resolveClassification: bundledClassificationResolver(BUNDLED_EXTENSIONS),
-  onChange(event) { persistHubChange(event); hubUI?.runtimeChanged(event,withdrawing.has(event.extension.manifest.id)||hubDisposed); },
+  onNotifications: notificationCenter.registerSource,
+  onChange(event) { for (const listener of packageRuntimeListeners) listener(event.extension.manifest.id); persistHubChange(event); hubUI?.runtimeChanged(event,withdrawing.has(event.extension.manifest.id)||hubDisposed); },
   onMessage(id, title, text) { hubUI?.showMessage(id, title, text); },
   onClose(id) { hubUI?.closeMessage(id); },
   onNativeWindow: (id,provider) => hubUI.registerNativeWindow(id,provider),
@@ -63,11 +88,11 @@ function provide(manifest, factory) {
     const source = {manifest: checked, factory}; sources.set(id, source);
     const ready = previous?.registered === false && bundledPolicies.get(id)?.management !== 'hub' ? Promise.resolve({ok: true}) : registerSource(id, bundledPolicies.get(id)?.management === 'hub' || previous?.enabled !== false);
     hubUI?.refresh();
-    return {ok: true, ready, async release() {
-      if (sources.get(id) !== source || hubDisposed) return;
+    return {ok: true, ready, release() {
+      if (sources.get(id) !== source || hubDisposed) return h.Promise.resolve();
       sources.delete(id); withdrawing.add(id);
-      try { if (extensionRuntime.get(id)) await extensionRuntime.uninstall(id); }
-      finally { withdrawing.delete(id); hubUI?.refresh(); }
+      const teardown = extensionRuntime.get(id) ? extensionRuntime.uninstall(id) : h.Promise.resolve();
+      return teardown.finally(() => {withdrawing.delete(id); hubUI?.refresh();}).then(() => undefined);
     }};
   } catch (error) { return {ok: false, error: error.message}; }
 }
@@ -86,7 +111,7 @@ const readSavedExtensionScript = createHubSavedScriptReader({
       return context.getRequestHeaders();
     },
   });
-const hubSelfUpdater = createHubSelfUpdater({currentVersion: HUB_VERSION, host: hubScriptHost,
+const hubSelfUpdater = createHubSelfUpdater({watchHostSave, currentVersion: HUB_VERSION, host: hubScriptHost,
   getRegistryBaseURL: () => registryClient.getBase(),
   storage: {getItem: key => h.sessionStorage.getItem(key), setItem: (key, value) => h.sessionStorage.setItem(key, value), removeItem: key => h.sessionStorage.removeItem(key)},
   backup(script, version) {
@@ -102,7 +127,19 @@ const hubSelfUpdater = createHubSelfUpdater({currentVersion: HUB_VERSION, host: 
   },
   readSavedScript: readSavedExtensionScript,
 });
+// Tavern Helper queues a debounced save of the global script tree. A
+// completion can arrive between writing the tree and opening confirmation.
+let hostSaveRevision = 0;
+const stopSaveRevision = watchHostSave(() => {hostSaveRevision++;});
+const projectInfo = createHubProjectInfo(h, (...args) => window.fetch(...args));
 const packageManager = createExtensionPackageManager({
+  projectInfo,
+  watchHostSave, getHostSaveRevision: stopSaveRevision ? () => hostSaveRevision : undefined,
+  watchRuntime(id, wake) {
+    const listener = changedId => {if (changedId === id) wake();};
+    packageRuntimeListeners.add(listener);
+    return () => packageRuntimeListeners.delete(listener);
+  },
   readSavedScript: readSavedExtensionScript,
   readSavedScripts: readSavedExtensionScript.readMany,
   getRunningVersion: (id, target) => {
@@ -144,22 +181,29 @@ async function withPackagePreference(id, enabled, action) {
 packageUI.setEnabled = (id, enabled) => withPackagePreference(id, enabled, () => packageManager.setEnabled(id, enabled));
 packageUI.uninstall = async id => {const result=await packageManager.uninstall(id);if(result?.action==='uninstalled')hubUI?.forgetNativeEntry(id);return result;};
 packageUI.install = (candidate, {onProgress, signal} = {}) => {
-  if (!/^[a-z0-9][a-z0-9._-]{1,79}$/.test(candidate?.id || '')) return Promise.reject(Error('Extension ID 无效。'));
+  if (!/^[a-z0-9][a-z0-9._-]*$(?![\s\S])/.test(candidate?.id || '')) return Promise.reject(Error('Extension ID 无效。'));
   if (bundledPolicies.get(candidate.id)?.management === 'hub') return Promise.reject(Error('此随包工具随 Hub 整体更新，无需单独安装。'));
   return withPackagePreference(candidate.id, true, () => packageManager.install(candidate, {onProgress, signal}));
 };
 const registryClient = createRegistryClient({host: h, defaultBaseURL: HUB_DEFAULT_REGISTRY_URL, fetch: (...args) => window.fetch(...args), crypto: window.crypto});
+function watchHostSave(listener) {
+  const {eventSource, eventTypes} = h.SillyTavern?.getContext?.() || {};
+  const event = eventTypes?.SETTINGS_UPDATED;
+  if (!event || typeof eventSource?.on !== 'function' || typeof eventSource.removeListener !== 'function') return;
+  eventSource.on(event, listener);
+  return () => eventSource.removeListener(event, listener);
+}
 hubUI = createHubUI(h, hubShell, HUB_ASSETS, extensionRuntime, {
   list: () => [...sources.values()].map(s => JSON.parse(JSON.stringify(s.manifest))),
   register: registerSource,
   policy: id => bundledPolicies.get(id),
-}, HUB_VERSION, hubSelfUpdater, {packages: packageUI, registry: registryClient});
+}, HUB_VERSION, hubSelfUpdater, {projectInfo, packages: packageUI, registry: registryClient, notifications:hubNotificationSource,onHubForeground:notificationView.setHubForeground,watchHostSave});
 // Keep the previous Hub bridge for callers; no polishing implementation lives here.
 const combinedUI = {open: hubUI.open, toggle: hubUI.toggle, back: hubUI.back};
 h.__meemeCombinedUI = combinedUI;
 const bundledReady = loadBundledExtensions(BUNDLED_EXTENSIONS, provide);
 let finishHubDisposal;
-const whenDisposed = new Promise(resolve => {finishHubDisposal = resolve;});
+const whenDisposed = new h.Promise(resolve => {finishHubDisposal = resolve;});
 const publicHub = Object.freeze({
   version: HUB_VERSION, apiVersion: 2, open: hubUI.open,
   ready: bundledReady, whenDisposed,
@@ -178,11 +222,26 @@ void Promise.resolve(publicHub.ready).then(() => {if (!hubDisposed) return hubSe
 function cleanupHub() {
   if (hubDisposed) return;
   hubDisposed = true;
+  stopSaveRevision?.();
   hubSelfUpdater.dispose();
-  h.__MieMieHubDisposal=whenDisposed;
-  // dispose() revokes every extension synchronously before its first await.
-  void Promise.resolve(extensionRuntime.dispose()).finally(()=>{
-    if(h.__MieMieHubDisposal===whenDisposed)delete h.__MieMieHubDisposal;
+  disconnectNativeNotifications(); notificationView.destroy(); notificationCenter.dispose(); notificationStyle.remove();
+  // Preserve normal asynchronous cleanup even after pagehide. Only a waiting
+  // replacement and an actually discarded frame together revoke the wait.
+  let frameObserver;
+  const handoff = h.__MieMieHubDisposal = {
+    then: whenDisposed.then.bind(whenDisposed),
+    successorWaiting() {
+      if (!hubFrame || detached.signal.aborted || frameObserver) return;
+      if (!hubFrame.isConnected) { detached.abort(); return; }
+      frameObserver = new h.MutationObserver(() => {
+        if (!hubFrame.isConnected) { frameObserver.disconnect(); detached.abort(); }
+      });
+      frameObserver.observe(h.document, {childList: true, subtree: true});
+    },
+  };
+  void extensionRuntime.dispose().finally(()=>{
+    frameObserver?.disconnect();
+    if(h.__MieMieHubDisposal===handoff)delete h.__MieMieHubDisposal;
     finishHubDisposal();
   });
   sources.clear(); hubUI.dispose(); hubShell.dispose();

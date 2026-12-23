@@ -7,7 +7,9 @@ export function createSubmissionSelects({host,form}) {
     if(focus&&old.trigger.isConnected)old.trigger.focus({preventScroll:true});
   }
   function outside(event){if(popup&&!popup.wrap.contains(event.target))close();}
-  function scrolled(event){if(popup&&!popup.menu.contains(event.target))close();}
+  // A long URL scrolls back to the beginning on blur, often just after the
+  // next picker opens. Only scrolling an ancestor can move its trigger.
+  function scrolled(event){if(popup&&event.target.contains?.(popup.trigger))close();}
   function resized(){close();}
   function key(event){
     if(!popup)return;
@@ -27,9 +29,13 @@ export function createSubmissionSelects({host,form}) {
       if(select.disabled)return;if(popup?.trigger===trigger){close(true);return;}close();
       const menu=doc.createElement('div');menu.className='mm-form-select-menu';menu.id='mm-submission-choice-'+(++sequence);menu.setAttribute('role','listbox');menu.setAttribute('aria-label',label);
       for(const option of select.options){if(option.disabled)continue;const b=doc.createElement('button');b.type='button';b.tabIndex=-1;b.setAttribute('role','option');b.setAttribute('aria-selected',String(option.selected));b.textContent=option.textContent;b.onclick=()=>{select.value=option.value;select.dispatchEvent(new host.Event('change',{bubbles:true}));sync();close(true);};menu.append(b);}
-      wrap.append(menu);const rect=trigger.getBoundingClientRect(),clip=form.closest('.mm-center-main')?.getBoundingClientRect(),v=host.visualViewport;
-      const top=Math.max(v?.offsetTop||0,clip?.top||0),bottom=Math.min((v?.offsetTop||0)+(v?.height||host.innerHeight),clip?.bottom||host.innerHeight);
-      const below=bottom-rect.bottom-8,above=rect.top-top-8,up=below<Math.min(240,above);
+      wrap.append(menu);const rect=trigger.getBoundingClientRect(),clip=trigger.closest('.mm-center-main')?.getBoundingClientRect(),v=host.visualViewport;
+      // The scrollport extends under the capsule. An exposed part of a
+      // trigger beside it can still be tapped, but every option must clear it.
+      const bar=form.querySelector(':scope > .mm-hub-capsule-wrap')?.getBoundingClientRect();
+      const top=Math.max(v?.offsetTop||0,clip?.top||0),bottom=Math.min((v?.offsetTop||0)+(v?.height||host.innerHeight),clip?.bottom||host.innerHeight,bar?.height?bar.top:Infinity);
+      const below=bottom-rect.bottom-8,above=Math.min(rect.top,bottom)-top-8,up=below<Math.min(240,above);
+      if(up&&rect.top>bottom)menu.style.bottom='calc(100% + '+(4+rect.top-bottom)+'px)';
       menu.dataset.side=up?'above':'below';menu.style.maxHeight=Math.max(44,Math.min(280,up?above:below))+'px';
       trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls',menu.id);popup={wrap,trigger,menu};
       const buttons=[...menu.children];(last?buttons.at(-1):buttons.find(b=>b.getAttribute('aria-selected')==='true')||buttons[0])?.focus({preventScroll:true});

@@ -5,9 +5,12 @@ import {HUB_COPY} from './ui-copy.js';
 const DOCK_KEY = 'meeme_timeline_dock_v1';
 const APPEARANCE_KEY = 'miemie_hub_orb_v1';
 export const DOCK_HOLD_MS = 900;
+export const ORB_BASE_SIZE = 64 * 0.8;
+export const ORB_MIN_PERCENT = 75;
+export const ORB_MAX_PERCENT = 125;
 const SLOP = 6;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-const orbPercent = value => Number.isFinite(value) ? clamp(Math.round(value), 50, 150) : 100;
+const orbPercent = value => Number.isFinite(value) ? clamp(Math.round(value), ORB_MIN_PERCENT, ORB_MAX_PERCENT) : 100;
 const peekDistance = size => Math.min(12, size * .18);
 
 export function createHubRoot(host, assets) {
@@ -46,7 +49,10 @@ export function createHubRoot(host, assets) {
   } catch (_) {}
   try {
     const saved = JSON.parse(host.localStorage.getItem(APPEARANCE_KEY));
-    appearance = {size: orbPercent(saved?.size), tucked: saved?.tucked === true};
+    // Keep the dock mode, but only reuse a percentage saved for this base diameter.
+    const size = saved?.sizeBase === ORB_BASE_SIZE ? orbPercent(saved.size) : 100;
+    appearance = {size, tucked: saved?.tucked === true && saved?.sidebar !== true};
+    if(saved?.sidebar===true)appearance.sidebar=true;
   } catch (_) {}
 
   function getDock() {
@@ -56,7 +62,7 @@ export function createHubRoot(host, assets) {
     const theme = host.getComputedStyle(root);
     const inset = edge => Math.max(margin, parseFloat(theme.getPropertyValue('--mie-safe-' + edge)) || 0);
     const minX = left + inset('left'), minY = top + inset('top');
-    const size = Math.max(1, Math.min(64 * appearance.size / 100,
+    const size = Math.max(1, Math.min(ORB_BASE_SIZE * appearance.size / 100,
       left + width - inset('right') - minX, top + height - inset('bottom') - minY));
     const maxX = Math.max(minX, left + width - inset('right') - size);
     const maxY = Math.max(minY, top + height - inset('bottom') - size);
@@ -69,6 +75,7 @@ export function createHubRoot(host, assets) {
     if (disposed) return null;
     const g = getDock();
     if (!borrowed) {
+      orb.hidden=appearance.sidebar===true;
       Object.assign(orb.style, {position:'fixed',left:g.x+'px',top:g.y+'px',width:g.size+'px',height:g.size+'px'});
       orb.toggleAttribute('data-dock-tucked', appearance.tucked);
       orb.style.setProperty('--mm-dock-peek', (peekDistance(g.size) * g.direction)+'px');
@@ -258,19 +265,26 @@ export function createHubRoot(host, assets) {
   host.addEventListener('resize', resized);
   const visual = host.visualViewport;
   visual?.addEventListener('resize', resized);visual?.addEventListener('scroll', resized);
+  function nextOrbAppearance(next) {
+    const sidebar=next.sidebar??(next.tucked===true?false:appearance.sidebar);
+    const result={size:orbPercent(next.size??appearance.size),tucked:!sidebar&&(next.tucked??appearance.tucked)};
+    if(sidebar)result.sidebar=true;
+    return result;
+  }
+  function persistOrbAppearance(value) {
+    try {host.localStorage.setItem(APPEARANCE_KEY,JSON.stringify({...value, sizeBase: ORB_BASE_SIZE}));return true;}
+    catch (_) {return false;}
+  }
   placeDock();
   return {
     root, orb, placeDock, getDock,
     getOrbAppearance: () => ({...appearance}),
+    saveOrbAppearance: next => !disposed && persistOrbAppearance(nextOrbAppearance(next)),
     setOrbAppearance(next, {save = true} = {}) {
       if (disposed) return false;
-      appearance = {size:orbPercent(next.size ?? appearance.size), tucked:next.tucked ?? appearance.tucked};
+      appearance=nextOrbAppearance(next);
       if (!borrowed) resized();
-      if (save) {
-        try { host.localStorage.setItem(APPEARANCE_KEY, JSON.stringify(appearance)); }
-        catch (_) {return false;}
-      }
-      return true;
+      return !save||persistOrbAppearance(appearance);
     },
     borrowOrb(container) {
       borrowed = true;

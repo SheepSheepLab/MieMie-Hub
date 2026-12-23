@@ -4,7 +4,15 @@
 
 适用于 MieMie Hub Extension API v2。这里只记录现有接口，不增加 Runtime、包管理或权限机制。
 
-本文对应 Hub 0.9.0；正式发布状态与附件见 [GitHub Releases](https://github.com/SheepSheepLab/MieMie-Hub/releases)。[社区开发统一入口](EXTENSION-DEVELOPER-GUIDE.md)帮助选择适配路径。**Runtime Compatibility 与 Managed Package Compatibility 是两个独立 Gate**：本文定义 Runtime、生命周期及展示能力；Package v1 独立校验机器结构，安装／更新目标还必须通过 API2 检查；正式产品与生产 Registry 安装验收仍 Pending。格式与校验见 [Package v1](EXTENSION-PACKAGE.md)。Runtime 注册成功不代表发布包可在线安装。
+基础契约对应 Hub 0.9.0。2027.1.0 本地候选新增下文的可选通知中心能力。正式发布状态与附件见 [GitHub Releases](https://github.com/SheepSheepLab/MieMie-Hub/releases)。[社区开发统一入口](EXTENSION-DEVELOPER-GUIDE.md)帮助选择适配路径。**Runtime Compatibility 与 Managed Package Compatibility 是两个独立 Gate**：本文定义 Runtime、生命周期及展示能力；Package v1 独立校验机器结构，安装／更新目标还必须通过 API2 检查；正式产品与生产 Registry 安装验收仍 Pending。格式与校验见 [Package v1](EXTENSION-PACKAGE.md)。Runtime 注册成功不代表发布包可在线安装。
+
+### 2027.1.0 本地候选的适用边界
+
+以下补充优先于下文旧基线中的字符数和固定等待时间。发布版仍按对应版本的实现核验。
+
+- [Runtime 注册](../src/extension-runtime.js)要求 `id` 非空，以小写字母或数字开头，其余字符可用小写字母、数字、点、下划线和连字符。同一 ID 不能重复注册。`name` 和已声明的 Launcher `title` 须含非空白文字，`launcher.icon` 如提供须为字符串。以上字段没有额外长度门槛。[通知中心](../src/notification-center.js)的任务 ID 使用非空字符串，在来源内保持稳定。
+- 生命周期、打开和清理回调按实际完成、报错或所属实例及展示请求的有效性处理。慢回调本身不会触发超时。导航或卸载后，仍应按下文的 Lease 约定检查异步结果。
+- 扩展中心投稿的展示名称单独适用 100 个 Unicode 码点的规则。它不限制独立注册、任务标识、说明或入口图标。
 
 ## 三个独立概念
 
@@ -19,6 +27,8 @@ Manifest Schema 为 1；`apiVersion` 为 2。可选 `hubApi` 的 min/max 必须�
 不支持的合法 API 声明以 `api-incompatible` 拒绝；Schema 或 API 类型／范围错误以 `manifest` 拒绝。Runtime 注册拒绝不删除物理脚本。
 
 必填：`schemaVersion: 1`、`apiVersion: 2`、`id`、`name`、`version`。
+
+> 本节后两段的字段长度是旧基线。当前候选按[本地候选的适用边界](#202710-本地候选的适用边界)执行。
 
 `id` 使用 2–80 位小写字母、数字、点、下划线或连字符，首字符是小写字母或数字；`name` 是非空文本，最多 80 字符；版本使用合法 SemVer `x.y.z`，无前导零，可带 `-` 预发布后缀；预发布段非空且纯数字段也不能有前导零。当前 Runtime 校验器不支持 `+build` 后缀。此兼容校验范围不作为官方发行命名规则：MieMie 官方产品版本与 Managed Package 版本使用无前导零、无后缀的 `MAJOR.MINOR.PATCH`，只有 Git Tag 使用 `v` 前缀；见 [版本规范](VERSIONING.md)。
 
@@ -71,12 +81,15 @@ Runtime 按普通函数调用 `factory(api)`，不提供内部记录作为 `this
 | `api.signal` | 实例取消信号；停用／卸载时立即 abort |
 | `api.onCleanup(fn)` | 返回 fn；登记逆序清理，单个失败不阻止其余清理；Session 已结束时立即安排有界清理 |
 | `api.guard(fn)` | 返回始终产生 Promise 的包装函数；实例失效返回 false，普通回调异常进入扩展级错误清理 |
+| `api.registerNotifications({accent})` | 可选；注册当前实例的通知来源，详见 [通知中心](#optional-notification-center) |
 | `api.showMessage(text)` | 仅启用实例可显示文本，成功返回 true，失效返回 false；有效实例传非文本抛错 |
 | `api.attachPanel(panel, {icon})` | 登记本实例的一个主面板，成功返回 true，失效返回 false；重复或无效面板抛错 |
 | `api.showPanel(surfaceLease)` | 从所属 Launcher 打开展示已挂载面板，返回 `Promise<boolean>` 或无效时的 false |
 | `api.closePanel(surfaceLease)` | 关闭当前实例自己的 Surface、返回原 Launcher；不触发生命周期停用；返回 `Promise<boolean>` 或无效时的 false |
 
 `onCleanup`／`guard` 的参数必须为函数，否则抛错。有效实例在未 attachPanel 时调用 showPanel 会抛错；closePanel 在没有面板时返回 false。
+
+> 以下生命周期和 Surface Lease 说明中的固定超时仅适用于原基线。
 
 扩展自行负责事件、Hook、请求、计时器、业务 DOM、对象 URL 等资源。Hub 不会自动追踪所有宿主副作用。默认生命周期等待超时为 10 秒，单项 onCleanup 等待最多 2 秒；超时无法强制中断任意 JavaScript。这是协作式运行机制，不是沙盒。
 
@@ -318,6 +331,55 @@ Hub 不拦截浏览器 history／popstate，也不提供 Android System Back 或
 disable、Runtime uninstall、Source release 和 Hub dispose 会同步撤销 Session、abort signal 并清除 Back Handler 引用，然后执行既有有界异步 teardown。扩展仍负责取消自己的确认窗口、监听、计时器和待写 UI，使用 `api.signal` 与 `api.onCleanup()`；Source release 不物理卸载脚本，Runtime uninstall 不删除业务数据。重新启用建立新 Session，重新注册处理器；旧 API／请求不能控制替代实例。处理器不写入 Manifest、Package、持久状态或公开快照。
 
 Hub dispose 移除其 keydown／keyup／blur 监听；反复打开与关闭不新增常驻键盘路由。Hub 关闭回主球；Hub Surface 返回蜂窝恢复对应图标。新焦点、pointer／keyboard 意图、新导航请求或 revoke／dispose 会取消旧的延迟焦点恢复。Native 焦点由扩展管理，Hub 不再把外球作为焦点恢复目的地。异步 Standalone 交接仍须等待原 Hub 的 `whenDisposed`，详见 [生命周期协议](LAUNCHER-PROTOCOL.md)。
+
+## Optional Notification Center
+
+`api.registerNotifications?.({accent})` 是 Hub 2027.1.0 本地候选的可选 API2 能力，可在 `activate()` 中注册。来源 ID 和群组名称来自当前扩展的 Manifest `id` 和 `name`。`accent` 可填宿主支持的 CSS 颜色，省略时使用中性边框。每个有效 Runtime Session 同时拥有一个来源。注册成功返回下表所列的句柄，重复注册或 Session 失效返回 `false`。旧 API2 Hub 的能力可能缺失，按需探测。无需 Launcher、Surface 或新增 Manifest 字段。
+
+| 句柄方法 | 作用 |
+| --- | --- |
+| `upsertTask(id, entry)` | 创建或更新进行中的任务。退出应用或切换到不同任务后，该条目可出现在紧凑列表及展开区。 |
+| `setForeground(id, visible)` | 当前页面已展示同一任务时传 `true`，结束该展示时传 `false`。状态仅作用于该来源的该 ID。进度、预告、历史及未读均受此去重约束。 |
+| `finishTask(id, {status, ...entry}, options?)` | 根据业务已确认结果结束任务。`status` 为 `success`、`error` 或 `pending`。默认移除进行中条目并创建临时通知。来源可设 `{retain:true}` 在紧凑区保留自己的完成态。`notify` 可显式控制临时通知，默认在 `retain` 时关闭。`onComplete({entry, remove})` 在后台结果交给通知中心时调用，`remove()` 只移除当次保留条目。前景完成时直接去重移除。 |
+| `removeTask(id)` | 无通知地移除任务，用于取消或清理。 |
+| `upsertPanel(id, entry)` / `removePanel(id)` | 管理只留在展开区的常驻内容。例如状态表格与显式操作。它没有进度行、临时预告或未读计数。 |
+| `pushTemporary(id, entry)` | 发送临时通知，可指定独立预告与展开内容。同来源、同 ID 已保留时不会重复加入。 |
+| `removeTemporary?.(id)` | 可选方法。撤下当前来源下同 ID 的临时通知、预告和未读记录，成功返回 `true`。条目不存在或来源失效时返回 `false`。使用可选链探测较早的 API2 Hub。 |
+| `dispose()` | 主动撤销来源及其条目。停用、Runtime 注销、来源撤回和 Hub 关闭时也会自动撤销。 |
+
+> 下段的 160 字符边界仅适用于原基线。
+
+`id` 在来源内使用稳定字符串，长度 1–160。不同执行使用不同 ID，或在复用前确保上一个执行及其通知已结束。通常先提交同任务前景状态，再上报任务。用户打开通知中心或点击某条任务只是查看和定位。为页面跳转、重试或取消提供单独命名的 `actions: [{label, run}]`，仅在用户点相应按钮时运行。应用自己的业务请求、回调和计时器继续由实例的生命周期负责管理。通知中心条目只存在于当前页面，刷新清空。
+
+描述可使用 `title`、`detail`、`progress`（`0`–`1`，`null` 表示无可靠比例）和 `actions`。全部为可选字段。`renderCompact(entry, document)`、`renderExpanded(entry, document)`、`renderPreview(entry, document)` 可同步返回自行创建的 DOM，用于不同展示场景。建议每次使用传入的 `document` 新建节点，避免移动应用正在使用的业务元素。紧凑行和预告的宿主控件负责点击定位，里面的自定义 DOM 用于展示。默认展开布局显示 `actions` 中声明的按钮。自定义展开视图可自己渲染控件，并调用 `entry.actions` 中对应的 `run`。宿主限制各区域的可用尺寸；扩展自己提供可访问名称并使用安全的文本渲染。不要将日志、凭据、聊天正文或宿主诊断放入通知内容。
+
+以下工厂可配合测试 Manifest 在隔离酒馆中使用。任务进度和临时结果由显式调用驱动，全部使用演示数据。
+
+```js
+function fixtureFactory(api) {
+  let source;
+  return {
+    activate() {
+      source = api.registerNotifications?.({accent:'#ae88ff'});
+      if (!source) return;
+      source.upsertPanel('overview', {
+        renderExpanded(_entry, doc) {
+          const status = doc.createElement('table');
+          const row = status.insertRow();
+          row.insertCell().textContent = '接口';
+          row.insertCell().textContent = '就绪';
+          return status;
+        },
+      });
+      source.setForeground('example-task', false);
+      source.upsertTask('example-task',{title:'示例任务',progress:0.4});
+      source.pushTemporary('example-tip',{title:'示例提醒',detail:'点开查看来源。'});
+    },
+  };
+}
+```
+
+原生适配在 SillyTavern 1.18.0／1.19.0 源码中核对事件载荷与执行位置。新角色回复需要同一角色聊天的普通生成和真实的 `CHARACTER_MESSAGE_RENDERED`，以及可区分正常结束的流式状态，或不涉及工具调用的非流式结果。收到 `GENERATION_ENDED` 或 `MESSAGE_RECEIVED` 不会单独触发通知。停止、切换聊天、首句、流式错误、工具中间输出以及当前聊天页面中已经可见的回复会被过滤。`CHARACTER_DUPLICATED` 仅在宿主已确认复制且页面不可见时补位，因为前台酒馆本身已有成功提示。角色标识、聊天正文与错误诊断不会写入原生通知。
 
 ## 验证与发布边界
 

@@ -6,12 +6,14 @@ Current compatibility baseline：
 
 | 项目 | 当前基线 |
 | --- | --- |
-| MieMie Hub 源码 | 0.9.0；正式发布状态与附件见 [GitHub Releases](https://github.com/SheepSheepLab/MieMie-Hub/releases) |
+| MieMie Hub 源码 | 2027.1.0 本地候选；正式发布状态与附件见 [GitHub Releases](https://github.com/SheepSheepLab/MieMie-Hub/releases) |
 | Extension API | v2 |
 | Extension Package | v1 |
 | Registry 依赖 | [Registry 0.7.0](https://github.com/SheepSheepLab/MieMie-Registry/releases/tag/v0.7.0) 支持 API1／API2 Manifest 校验；线上 Managed Package 按实际包独立验收，Registry 按精确 Origin 放行 |
 
 本指南只负责入口与导航，不新增 Protocol、Package Format 或 API Version；详细契约仍以各自规范为准。**Catalog 收录、Runtime Compatibility 和 Managed Package Compatibility 是不同判断。** 能在 Hub 运行，不代表可以由 Hub 在线安装更新；有安装包，也不代表其 Runtime、业务或安全性已经验收。
+
+在 2027.1.0 本地候选中，投稿到扩展中心的名称最多 100 个 Unicode 码点。超过时页面明确提示并保留输入。此规则只适用于投稿名称。独立扩展的字段要求见 [Runtime 注册](EXTENSION-API.md#202710-本地候选的适用边界)，托管附件按 [Package v1 校验范围](EXTENSION-PACKAGE.md#202710-本地候选的校验范围)核实实际字节数、来源及摘要。使用线上中继前请分别核实目标服务与客户端版本。
 
 ## 选择需要的能力
 
@@ -23,6 +25,7 @@ Current compatibility baseline：
 | Honeycomb Launcher | 可选；需要蜂窝入口时声明，后台扩展无需提供 | [EXTENSION-API](EXTENSION-API.md) |
 | Surface | 可选；使用 Hub 面板展开／返回动画时接入 | [EXTENSION-API](EXTENSION-API.md) |
 | Back Navigation | 可选；希望 Escape 先处理内部交互层时采用；未采用时使用默认返回 | [EXTENSION-API](EXTENSION-API.md#optional-back-navigation) |
+| Notification Center | 可选；后台任务、临时通知和常驻内容，支持按任务去重 | [EXTENSION-API](EXTENSION-API.md#optional-notification-center) |
 | Native Window | 可选；统一注册 mount/open/release，原生入口自行管理窗口，与蜂窝共享业务实例 | [EXTENSION-API](EXTENSION-API.md#unified-native-window) |
 | Standalone dual-mode | 可选；承诺有无 Hub 均可运行时，需要正确处理交接 | [LAUNCHER-PROTOCOL](LAUNCHER-PROTOCOL.md) |
 
@@ -83,6 +86,10 @@ Extension 保持业务内容所有权；Hub 负责已接入面板的展示、位
 和自己的操作有效性；`api.closePanel(surfaceLease)` 始终是直接关闭，不再次触发处理器。
 异常处理、长按、原生 Dialog、清理和完整示例以正式 API 文档为准。
 
+### 可选：接入聊天顶部通知中心
+
+在支持该能力的 Hub 2027.1.0 本地候选中，使用 `api.registerNotifications?.({accent})` 注册来源。已有 API2 Hub 可通过能力探测继续使用原有界面。使用同一个操作 ID 更新后台进度，并在同一任务回到前景时调用 `setForeground`。作者可自行提供紧凑行、临时预告或展开视图，也可提供一直留在展开区的应用内容。完整签名与隔离示例见 [Optional Notification Center](EXTENSION-API.md#optional-notification-center)。
+
 ## 5. 可选独立原生悬浮球
 
 使用 [统一 Native Window](EXTENSION-API.md#unified-native-window)。在 `api.attachPanel(panel)` 后调用一次 `api.registerNativeWindow({mount, open, release, ownsEvent})`；`ownsEvent` 可选。`mount` 挂载入口并返回清理句柄，`open` 接收当前 Native Lease，`release` 同步释放展示控制权；蜂窝与原生入口共用业务实例。原生展示、手势、动画、弹窗、焦点由扩展负责；Hub 只管理控制权与系统前景。同步 release 必须取消旧任务，异步 UI 更新必须检查捕获的 Native Lease。
@@ -108,6 +115,7 @@ Extension 保持业务内容所有权；Hub 负责已接入面板的展示、位
 - [ ] 若提供 Launcher，`contributes.launcher` 与 `open()` 配套，反复打开不新增业务实例。
 - [ ] 若采用 Surface，打开／返回／停用过程中面板与资源状态正确。
 - [ ] 若采用 Back Handler，独立 Escape 一次返回一层、长按不连退，异常保留草稿，关闭后焦点与真实 Origin 相符；未接入时维持原行为。
+- [ ] 若接入通知中心，同一任务前景不重复，后台收到真实结果，停用后来源与动作均失效。
 - [ ] 若采用 Native Window，入口开关、Mount signal 和 dispose 正确；蜂窝与原生入口共用同一业务实例；拖动、缩放、开关、草稿和原生输入保持，切换及撤销同步结束旧手势／动画，失效 lease 不再写入。
 - [ ] Hub 展开时原生普通窗口／球不穿透前景；收起完成后恢复交互。浏览器 top-layer modal 按原生规则单独验收。
 - [ ] 若支持 dual-mode，双启动顺序、Hub 重载和异步 handoff 均保持单实例。

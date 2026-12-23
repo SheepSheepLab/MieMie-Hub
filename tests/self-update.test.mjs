@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
 import {createHubScriptHost} from '../src/hub-script-host.js';
 import {HUB_UPDATE_REPOSITORY_API, HUB_UPDATE_PACKAGE_ID, HUB_UPDATE_PENDING_KEY,
-  HUB_UPDATE_METADATA_LIMIT, HUB_UPDATE_ASSET_LIMIT, hashHubUpdateBytes,
+  hashHubUpdateBytes,
   validateHubUpdateRelease, validateHubUpdateMetadata, validateHubUpdatePackage,
   createHubSavedScriptReader, createHubSelfUpdater} from '../src/hub-self-update.js';
 
@@ -106,7 +106,7 @@ test('release validator locks release ID, exact tag, unique ASCII assets and off
   for (const mutate of [
     r => {r.assets.pop();}, r => {r.assets.push(clone(r.assets[0]));}, r => {r.assets[0].name = '咩咩Hub.json';},
     r => {r.assets[0].state = 'new';}, r => {r.assets[0].digest = null;}, r => {r.assets[0].digest = 'sha256:bad';},
-    r => {r.assets[0].size = HUB_UPDATE_ASSET_LIMIT + 1;}, r => {r.assets[1].size = HUB_UPDATE_METADATA_LIMIT + 1;},
+    r => {r.assets[0].size = Number.MAX_SAFE_INTEGER + 1;},
     r => {r.assets[0].size = 0;}, r => {r.assets[0].id = 1.2;},
     r => {r.assets[0].url = 'https://example.invalid/download';},
     r => {r.assets[0].url = HUB_UPDATE_REPOSITORY_API + '/releases/assets/999';},
@@ -157,6 +157,76 @@ test('package validator checks raw size/hash, single script shape, product marke
     const repacked = await fixture({script: invalid.script});
     await assert.rejects(validateHubUpdatePackage(repacked.bytes, repacked.metadata, webcrypto), hasCode('identity'));
   }
+});
+
+test('large release metadata and a long valid build header install and confirm', async t => {
+  const script = newPackage();
+  script.content = script.content.replace('// MieMie-Hub-Build: ', '// MieMie-Hub-Build: ' + ' '.repeat(1800));
+  const data = await fixture({script});
+  data.metadataBytes = encode(' '.repeat(70000) + JSON.stringify(data.metadata));
+  const metadataAsset = data.release.assets[1];
+  metadataAsset.size = data.metadataBytes.length;
+  metadataAsset.digest = 'sha256:' + await hashHubUpdateBytes(data.metadataBytes, webcrypto);
+  data.release.body = 'x'.repeat(70000);
+  const sys = system(t, data);
+  assert.equal((await sys.updater.start(target())).status, 'awaiting-reload');
+  assert.equal((await sys.next().resume()).status, 'completed');
+  assert.equal(sys.readTrees()[1].content, script.content);
+});
+
+test('direct Hub update above the Registry limit preserves the existing instance and confirms after restart', async t => {
+  const script = newPackage();
+  script.content += '\n/*' + 'x'.repeat(16 * 1024 * 1024) + '*/';
+  const data = await fixture({script});
+  const sys = system(t,data,{updater:{getRegistryBaseURL:()=>'https://relay.example',assetTimeoutMs:5000,confirmationTimeoutMs:5000}});
+  const result = await sys.updater.start(target());
+  assert.equal(result.status,'awaiting-reload',result.error);
+  assert.equal(sys.writes(),1);
+  const [other,installed] = sys.readTrees();
+  assert.equal(installed.id,'actual-installed-id');
+  assert.deepEqual(installed.data,installedScript().data);
+  assert.deepEqual(other,otherScript());
+  assert.equal(await hashHubUpdateBytes(encode(installed.content),webcrypto),data.metadata.contentSha256);
+  assert.ok(sys.calls.every(call=>!call.url.startsWith('https://relay.example/')));
+  assert.equal((await sys.next().resume()).status,'completed');
+});
+
+test('Hub updater verifies large assets via Registry after direct failure', async t => {
+  const script = newPackage();
+  script.content += '\n/*' + 'x'.repeat(16 * 1024 * 1024) + '*/';
+  const data=await fixture({script});
+  const sys=system(t,data,{updater:{getRegistryBaseURL:()=>'https://relay.example',
+    fetch:async url=>{
+      if(url === data.release.assets[0].url)throw new TypeError('fixture CORS failure');
+      if(url==='https://relay.example/api/hub/releases/asset') return response(data.bytes,url);
+      return response(url===data.release.assets[1].url ? data.metadataBytes : encode(data.release),url);
+    }}});
+  const result=await sys.updater.start(target());
+  assert.equal(result.status,'awaiting-reload',result.error);
+  assert.equal(sys.writes(),1);assert.equal((await sys.next().resume()).status,'completed');
+});
+
+test('settings over the former response limit still confirm only the requested native script', async () => {
+  const expected={id:'wanted',name:'Synthetic Hub',content:'void 0;'};
+  const prefix=encode('{"settings":'+JSON.stringify(JSON.stringify({
+    extension_settings:{tavern_helper:{script:{scripts:[{type:'script',...expected}]}}}
+  })) + ',"unrelated":"');
+  const chunk=encode('x'.repeat(1024*1024));
+  const calls=[];
+  const reader=createHubSavedScriptReader({origin:'https://audit.test',getRequestHeaders:()=>({}),
+    fetch:async (url,init)=>{
+      calls.push([url,init.credentials]);
+      return response(new ReadableStream({start(controller){
+        controller.enqueue(prefix);
+        for(let index=0;index<64;index++)controller.enqueue(chunk);
+        controller.enqueue(encode('"}'));
+        controller.close();
+      }}),url);
+    }});
+  const found=await reader.readMany(['wanted','absent'],new AbortController().signal);
+  assert.deepEqual(found.get('wanted'),expected);
+  assert.equal(found.has('absent'),false);
+  assert.deepEqual(calls,[['https://audit.test/api/settings/get','same-origin']]);
 });
 
 test('full update preserves the latest tree, downloads backup, stores only a small handoff and confirms after reload', async t => {
@@ -251,9 +321,9 @@ test('streamed sizes and declared response limits reject oversized or truncated 
     let cancelled = false;
     const sys = system(t, data, {fetch: async (url, init, index) => {
       if (index === 1) return response(encode(data.release), url);
-      if (kind === 'length') return response(data.metadataBytes, url, {headers: {'content-length': String(HUB_UPDATE_METADATA_LIMIT + 1)}});
+      if (kind === 'length') return response(data.metadataBytes, url, {headers: {'content-length': 'invalid'}});
       if (kind === 'truncated') return response(data.metadataBytes.slice(0, -1), url);
-      const stream = new ReadableStream({start(c) {c.enqueue(new Uint8Array(HUB_UPDATE_METADATA_LIMIT + 1));}, cancel() {cancelled = true;}});
+      const stream = new ReadableStream({start(c) {c.enqueue(new Uint8Array(65537));}, cancel() {cancelled = true;}});
       return response(stream, url);
     }});
     assert.equal((await sys.updater.start(target())).status, 'failed'); assert.equal(sys.writes(), 0);
@@ -261,13 +331,16 @@ test('streamed sizes and declared response limits reject oversized or truncated 
   }
 });
 
-test('a late fetch that ignores AbortSignal cannot install after timeout', async t => {
+test('a late fetch that ignores AbortSignal cannot install after player cancellation', async t => {
   const data = await fixture(); let resolveLate;
   const sys = system(t, data, {fetch: (url, init, index) => index === 1 ? Promise.resolve(response(encode(data.release), url))
     : new Promise(resolve => {resolveLate = () => resolve(response(data.metadataBytes, url));}),
     updater: {metadataTimeoutMs: 10}});
-  const result = await sys.updater.start(target());
-  assert.equal(result.status, 'failed'); assert.match(result.error, /超时/);
+  const job = sys.updater.start(target());
+  while (!resolveLate) await settle();
+  sys.updater.cancel();
+  const result = await job;
+  assert.equal(result.status, 'cancelled');
   resolveLate(); await settle(); await settle();
   assert.equal(sys.writes(), 0); assert.equal(sys.backups.length, 0);
 });
@@ -401,7 +474,7 @@ test('resume requires matching version, instance and content; failed confirmatio
     sys => ({host: {snapshot: () => ({...sys.hostFor('0.2.2').snapshot(), id: 'wrong-id'})}}),
     sys => ({host: {snapshot: () => ({...sys.hostFor('0.2.2').snapshot(), content: 'wrong code'})}}),
     () => ({readSavedScript: undefined}),
-    () => ({readSavedScript: async () => installedScript(), confirmationTimeoutMs: 10}),
+    () => ({readSavedScript: async () => { throw Error("host persistence unavailable"); }}),
   ]) {
     const sys = system(t, data); await sys.updater.start(target());
     const next = sys.next({readSavedScript: async () => sys.readTrees()[1], ...makeOptions(sys)});
@@ -409,7 +482,7 @@ test('resume requires matching version, instance and content; failed confirmatio
   }
 });
 
-test('resume pending validation, expiry and concurrent confirmation are bounded', async t => {
+test('resume validates the saved target, shares concurrent confirmation and accepts a previous-day handoff', async t => {
   const data = await fixture(), sys = system(t, data); await sys.updater.start(target());
   let readResolve;
   const next = sys.next({readSavedScript: () => new Promise(resolve => {readResolve = resolve;})});
@@ -421,7 +494,7 @@ test('resume pending validation, expiry and concurrent confirmation are bounded'
     assert.equal((await sys.next().resume()).status, 'unconfirmed');
   }
   const expiredSys = system(t, data); await expiredSys.updater.start(target());
-  assert.equal((await expiredSys.next({now: () => 1700000000000 + 86400001}).resume()).status, 'unconfirmed');
+  assert.equal((await expiredSys.next({now: () => 1700000000000 + 86400001}).resume()).status, 'completed');
 });
 
 test('saved-script reader is same-origin, read-only, and extracts only the exact global instance', async () => {
@@ -511,7 +584,7 @@ test('Hub relay errors, tampering, redirects, opaque responses and service switc
     assert.ok(!result.error.includes('private diagnostics'));
   }
 });
-test('Hub relay timeout and teardown cannot write after a late response',async t=>{
+test('Hub relay player cancellation and teardown cannot write after a late response',async t=>{
   for(const cancel of [false,true]){
     const data=await fixture();let finish;
     const sys=system(t,data,{updater:{getRegistryBaseURL:()=> 'https://registry.example.org',metadataTimeoutMs:15},fetch:async(url)=>{
@@ -519,15 +592,24 @@ test('Hub relay timeout and teardown cannot write after a late response',async t
       if(url.startsWith(HUB_UPDATE_REPOSITORY_API))throw TypeError('CORS');
       return new Promise(resolve=>{finish=()=>resolve(response(data.metadataBytes,url));});
     }});
-    const pending=sys.updater.start(target());while(!finish)await settle();if(cancel)sys.updater.dispose();await pending;finish();await settle();assert.equal(sys.writes(),0);
+    const pending=sys.updater.start(target());while(!finish)await settle();if(cancel)sys.updater.dispose();else sys.updater.cancel();assert.equal((await pending).status,'cancelled');finish();await settle();assert.equal(sys.writes(),0);
   }
 });
 
-test('saved new Hub code with old name cannot complete or clear the handoff', async t => {
+test('handoff waits for the native save event and verifies both name and content', async t => {
   const data=await fixture(), sys=system(t,data); await sys.updater.start(target());
-  const next=sys.next({readSavedScript:async()=>({...sys.readTrees()[1],name:'用户自定义 Hub 名称 0.2.1'}),confirmationTimeoutMs:15});
-  assert.equal((await next.resume()).status,'unconfirmed');
-  assert.ok(sys.storage.getItem(HUB_UPDATE_PENDING_KEY)); assert.equal(sys.writes(),1);
+  let reads=0, wake, saved=installedScript();
+  const next=sys.next({watchHostSave(listener){wake=listener;return ()=>{wake=null;};},
+    readSavedScript:async()=>{reads++;return saved;}});
+  t.mock.timers.enable({apis:['setTimeout']});
+  const job=next.resume();
+  while(!reads)await settle();
+  t.mock.timers.tick(180000);await settle();
+  assert.equal(reads,1);assert.equal(next.getState().status,'confirming');
+  saved={...sys.readTrees()[1],name:'旧名称'};wake();await settle();
+  assert.equal(reads,2);assert.ok(sys.storage.getItem(HUB_UPDATE_PENDING_KEY));assert.equal(sys.writes(),1);
+  saved=sys.readTrees()[1];wake();
+  assert.equal((await job).status,'completed');assert.equal(wake,null);assert.equal(sys.writes(),1);
 });
 
 test('new writer missing in-memory name fails rather than silently repairing its own failed write', async t => {
@@ -589,4 +671,71 @@ test('saved-script batch reads settings once and isolates invalid matches by exa
  assert.equal(results.get('invalid').code,'persistence');
  assert.equal(results.has('missing'),false);
  assert.equal(results.has('unrelated'),false);
+});
+
+test('a Hub self-update with valid streaming progress beyond sixty seconds installs the exact original instance',async t=>{
+  const data=await fixture();
+  let pending,assetSignal,cancelled=false;
+  const sys=system(t,data,{updater:{assetTimeoutMs:undefined},fetch:(url,init)=>{
+    if(url===HUB_UPDATE_REPOSITORY_API+'/releases/201')return response(encode(data.release),url);
+    if(url===data.release.assets[1].url)return response(data.metadataBytes,url);
+    if(url!==data.release.assets[0].url)throw Error('unexpected URL '+url);
+    assetSignal=init.signal;
+    return response(new ReadableStream({start(controller){pending=controller;},cancel(){cancelled=true;}}),url);
+  }});
+  t.mock.timers.enable({apis:['setTimeout']});
+  const job=sys.updater.start(target());
+  for(let i=0;!pending&&i<1000;i++)await settle();
+  assert.ok(pending);
+  const size=data.bytes.length;
+  let offset=0;
+  for(const end of [50,100,150,size]){
+    t.mock.timers.tick(20000);await settle();
+    assert.equal(assetSignal.aborted,false);
+    assert.equal(cancelled,false);
+    pending.enqueue(data.bytes.slice(offset,end));offset=end;await settle();
+  }
+  pending.close();
+  assert.equal((await job).status,'awaiting-reload');
+  assert.equal(sys.writes(),1);
+  assert.equal(sys.readTrees()[1].id,'actual-installed-id');
+  assert.equal(sys.readTrees()[1].content,data.script.content);
+  assert.deepEqual(sys.readTrees()[1].data,installedScript().data);
+  assert.equal((await sys.next().resume()).status,'completed');
+});
+
+for(const end of ['idle','dispose','too-large']) test('Hub self-update keeps streaming failure and cancellation guards after progress on '+end,async t=>{
+  const data=await fixture();
+  let stream,assetSignal,cancelled=false;
+  const sys=system(t,data,{updater:{assetTimeoutMs:undefined},fetch:(url,init)=>{
+    if(url===HUB_UPDATE_REPOSITORY_API+'/releases/201')return response(encode(data.release),url);
+    if(url===data.release.assets[1].url)return response(data.metadataBytes,url);
+    if(url!==data.release.assets[0].url)throw Error('unexpected URL '+url);
+    assetSignal=init.signal;
+    return response(new ReadableStream({start(c){stream=c;},cancel(){cancelled=true;}}),url);
+  }});
+  t.mock.timers.enable({apis:['setTimeout']});
+  const job=sys.updater.start(target());
+  for (let i=0;!stream&&i<1000;i++)await settle();
+  assert.ok(stream);
+  t.mock.timers.tick(20000);
+  stream.enqueue(data.bytes.slice(0,10));await settle();
+  if(end==='idle'){
+    t.mock.timers.tick(59000);await settle();
+    stream.enqueue(new Uint8Array());await settle();
+    assert.equal(assetSignal.aborted,false);
+    t.mock.timers.tick(120000);await settle();
+    assert.equal(assetSignal.aborted,false);
+    assert.equal(sys.writes(),0);
+    stream.enqueue(data.bytes.slice(10));stream.close();
+    assert.equal((await job).status,'awaiting-reload');
+    assert.equal(sys.writes(),1);
+    assert.equal((await sys.next().resume()).status,'completed');
+    return;
+  }else if(end==='dispose')sys.updater.dispose();
+  else stream.enqueue(data.bytes);
+  assert.equal((await job).status,end==='dispose'?'cancelled':'failed');
+  await settle();assert.equal(cancelled,true);
+  assert.equal(assetSignal.aborted,end!=='too-large');
+  assert.equal(sys.writes(),0);assert.equal(sys.backups.length,0);
 });

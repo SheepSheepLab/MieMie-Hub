@@ -1,0 +1,11 @@
+{
+  "theme": "hub",
+  "name": "咩咩Hub",
+  "englishName": "MieMie Hub",
+  "repository": "https://github.com/SheepSheepLab/MieMie-Hub",
+  "rights": "Copyright © 2026 SheepSheep（限其依法享有相应权利的原创贡献）。各贡献者保留各自贡献的版权。",
+  "copyright": "Copyright © 2026 SheepSheep",
+  "licenseTitles": {
+    "qrcode-generator-LICENSE": "qrcode-generator · MIT"
+  }
+}
